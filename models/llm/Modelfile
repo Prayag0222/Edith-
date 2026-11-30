@@ -1,0 +1,7 @@
+FROM hf.co/unsloth/Qwen3-4B-Instruct-2507-GGUF:Q4_K_M
+
+PARAMETER temperature 0.7
+PARAMETER top_p 0.8
+PARAMETER top_k 20
+PARAMETER repeat_penalty 1.1
+PARAMETER num_ctx 2048

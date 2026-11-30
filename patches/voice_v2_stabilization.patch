@@ -1,0 +1,1261 @@
+diff --git a/app/voice_v2/README.md b/app/voice_v2/README.md
+index e51e211..a8b19cf 100644
+--- a/app/voice_v2/README.md
++++ b/app/voice_v2/README.md
+@@ -52,3 +52,15 @@ Each subscriber queue is bounded. Slow consumers lose oldest blocks rather than
+ accumulating stale audio. This favors conversational latency over delayed audio.
+ 
+ Do not run the test simultaneously with the old EDITH voice loop.
++
++## Voice V2 stabilization notes
++
++- Wake-word detection receives the original 16 kHz mono float32 chunks. GTCRN
++  enhancement is applied only to completed STT audio and never to wake-word chunks.
++- GTCRN is controlled with `EDITH_DENOISE_ENABLED=true|false`. Invalid, empty,
++  size-changed, or unstable enhancement output falls back to raw audio.
++- Indic-Transcribe-Flex runs only on OpenVINO CPU. The model cache is retained
++  across hibernation and released at final VoiceEngine shutdown.
++- `REDACTED`, `[REDACTED]`, and `<REDACTED>` are rejected before the
++  transcription payload reaches the LLM. Empty transcripts remain a no-speech
++  event and preserve the existing `dict | None` integration contract.
+diff --git a/app/voice_v2/core/audio_input.py b/app/voice_v2/core/audio_input.py
+index 2c9c41a..3f0952c 100644
+--- a/app/voice_v2/core/audio_input.py
++++ b/app/voice_v2/core/audio_input.py
+@@ -207,7 +207,10 @@ class AudioInputService:
+ 
+     def _audio_callback(self, indata, frames, time_info, status):
+         # Keep callback work minimal: copy samples and enqueue only.
+-        if status and getattr(status, "input_overflow", False):
++        overflow_before_capture = bool(
++            status and getattr(status, "input_overflow", False)
++        )
++        if overflow_before_capture:
+             self._callback_overflows += 1
+         samples = np.asarray(indata[:, 0], dtype=np.float32).copy()
+         if samples.size == 0:
+@@ -219,7 +222,7 @@ class AudioInputService:
+             sample_rate=self.config.sample_rate,
+             sequence=self._sequence,
+             captured_at=time.monotonic(),
+-            overflow_before_capture=bool(status),
++            overflow_before_capture=overflow_before_capture,
+         )
+         try:
+             self._input_queue.put_nowait(chunk)
+diff --git a/app/voice_v2/engine.py b/app/voice_v2/engine.py
+index c1637e5..0b20f46 100644
+--- a/app/voice_v2/engine.py
++++ b/app/voice_v2/engine.py
+@@ -411,7 +411,7 @@ class VoiceEngine:
+         self._conversation_active = False
+ 
+     def hibernate(self) -> None:
+-        """Release the cached STT model while preserving wake-word monitoring."""
++        """Keep the STT model warm while preserving wake-word monitoring."""
+ 
+         if self._closed:
+             raise RuntimeError("VoiceEngine is closed")
+@@ -421,11 +421,8 @@ class VoiceEngine:
+                 "VoiceEngine must be idle before hibernation"
+             )
+ 
+-        if self._stt is not None:
+-            self._stt.close()
+-
+         logger.info(
+-            "Whisper model cache released; microphone and wake monitor remain active"
++            "STT model kept cached; microphone and wake monitor remain active"
+         )
+ 
+     # --------------------------------------------------
+diff --git a/app/voice_v2/processing/audio_processor.py b/app/voice_v2/processing/audio_processor.py
+index 00cc5ad..19d1d03 100644
+--- a/app/voice_v2/processing/audio_processor.py
++++ b/app/voice_v2/processing/audio_processor.py
+@@ -18,13 +18,15 @@ class AudioProcessor:
+     """Lightweight measurement and validation; does not destructively denoise."""
+ 
+     def __init__(self, silence_rms_threshold: float = 0.002,
+-                 clipping_threshold: float = 0.999):
++                 clipping_threshold: float = 0.999,
++                 denoise_enabled: bool | None = None):
+         if silence_rms_threshold < 0:
+             raise ValueError("silence_rms_threshold cannot be negative")
+         if not 0 < clipping_threshold <= 1:
+             raise ValueError("clipping_threshold must be in (0, 1]")
+         self.silence_rms_threshold = silence_rms_threshold
+         self.clipping_threshold = clipping_threshold
++        self.denoise_enabled = DENOISE_ENABLED if denoise_enabled is None else denoise_enabled
+ 
+     @staticmethod
+     def normalize_input(audio: np.ndarray) -> np.ndarray:
+@@ -35,7 +37,7 @@ class AudioProcessor:
+ 
+     def process(self, audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
+         samples = self.normalize_input(audio)
+-        if not DENOISE_ENABLED:
++        if not self.denoise_enabled:
+             return samples
+         return denoise_audio(samples, sample_rate)
+ 
+diff --git a/app/voice_v2/processing/denoiser.py b/app/voice_v2/processing/denoiser.py
+index cef9c92..0041d90 100644
+--- a/app/voice_v2/processing/denoiser.py
++++ b/app/voice_v2/processing/denoiser.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import logging
++import os
+ from pathlib import Path
+ import threading
+ 
+@@ -9,7 +10,14 @@ import numpy as np
+ 
+ logger = logging.getLogger(__name__)
+ 
+-DENOISE_ENABLED = True
++def _env_enabled(name: str, default: bool) -> bool:
++    value = os.getenv(name)
++    if value is None:
++        return default
++    return value.strip().lower() in {"1", "true", "yes", "on"}
++
++
++DENOISE_ENABLED = _env_enabled("EDITH_DENOISE_ENABLED", True)
+ SAMPLE_RATE = 16000
+ MODEL_PATH = (
+     Path(__file__).resolve().parents[3]
+@@ -77,7 +85,9 @@ class _GTCRNDenoiser:
+                 if (
+                     result.sample_rate != SAMPLE_RATE
+                     or not enhanced.size
++                    or enhanced.size != samples.size
+                     or not np.all(np.isfinite(enhanced))
++                    or float(np.max(np.abs(enhanced))) > 1.5
+                 ):
+                     logger.warning(
+                         "GTCRN returned invalid audio; using raw audio"
+diff --git a/app/voice_v2/recognition/config.py b/app/voice_v2/recognition/config.py
+index f111bea..f271cd0 100644
+--- a/app/voice_v2/recognition/config.py
++++ b/app/voice_v2/recognition/config.py
+@@ -1,4 +1,6 @@
+ from dataclasses import dataclass
++
++
+ @dataclass(frozen=True, slots=True)
+ class STTConfig:
+     model_size: str = "small"
+@@ -19,6 +21,10 @@ class STTConfig:
+     gpu_min_free_vram_mb: float = 1200.0
+     gpu_max_utilization: float = 75.0
+     inference_lock: bool = True
++    indic_model_dir: str = r"D:\Edith\indic-ov\flex"
++    indic_inference_script: str = r"D:\Edith\indic-ov\inference_openvino.py"
++    indic_cache_dir: str = r"D:\Edith\indic-ov\cache"
++    denoise_enabled: bool = True
+     def __post_init__(self):
+         if self.sample_rate not in (8000, 16000, 22050, 44100, 48000): raise ValueError("Unsupported sample rate")
+         if not self.model_size: raise ValueError("model_size cannot be empty")
+diff --git a/app/voice_v2/recognition/stt_engine.py b/app/voice_v2/recognition/stt_engine.py
+index e49f8c7..2222681 100644
+--- a/app/voice_v2/recognition/stt_engine.py
++++ b/app/voice_v2/recognition/stt_engine.py
+@@ -3,181 +3,295 @@ import os
+ from pathlib import Path
+ import threading
+ import time
++
+ import numpy as np
++
+ from .base import STTBackend
+ from .config import STTConfig
+-from .model_manager import WhisperModelManager
+-from .transcription_result import TranscriptionResult, TranscriptionSegment
++from .indic_model_manager import IndicTranscribeModelManager
++from .transcription_result import (
++    TranscriptionResult,
++    TranscriptionSegment,
++)
+ from app.voice_v2.processing.audio_processor import AudioProcessor
+ 
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
+-def setup_cuda_dll_paths():
+-    import sysconfig
+-    import os
+-
+-    if not hasattr(os, "add_dll_directory"):
+-        return []
+-
+-    handles = []
+-    site_packages = sysconfig.get_path("purelib")
+-    nvidia_path = os.path.join(site_packages, "nvidia")
+-
+-    dll_directories = [
+-        os.path.join(nvidia_path, "cublas", "bin"),
+-        os.path.join(nvidia_path, "cudnn", "bin"),
+-    ]
+-
+-    existing_path = os.environ.get("PATH", "")
+-    existing_entries = {
+-        os.path.normcase(os.path.abspath(entry))
+-        for entry in existing_path.split(os.pathsep)
+-        if entry
+-    }
+-    path_entries = []
+-    for directory in dll_directories:
+-        if os.path.isdir(directory):
+-            handles.append(os.add_dll_directory(directory))
+-            if os.path.normcase(os.path.abspath(directory)) not in existing_entries:
+-                path_entries.append(directory)
+-
+-    if path_entries:
+-        if existing_path:
+-            path_entries.append(existing_path)
+-        os.environ["PATH"] = os.pathsep.join(path_entries)
+-
+-    return handles
++class SpeechToTextEngine(STTBackend):
++    """
++    Indic-Transcribe-Flex OpenVINO INT8 speech recognition.
+ 
++    Receives completed audio from the existing voice pipeline.
++    Does not open a microphone, run wake-word detection, or run VAD.
++    """
+ 
+-_CUDA_DLL_HANDLES = setup_cuda_dll_paths()
++    MODEL_NAME = "indic-transcribe-flex-openvino-int8"
+ 
+-class SpeechToTextEngine(STTBackend):
+-    # Accepts completed Phase 3 audio; never opens a microphone or runs VAD.
+     def __init__(self, config=None, model_manager=None, task_classifier=None):
+         self.config = config or STTConfig()
+-        self.model_manager = model_manager or WhisperModelManager(self.config)
++
++        self.model_manager = model_manager or IndicTranscribeModelManager(
++            model_dir=getattr(self.config, "indic_model_dir", None),
++            inference_script=getattr(
++                self.config,
++                "indic_inference_script",
++                None,
++            ),
++            cpu_threads=self.config.cpu_threads,
++            cache_dir=getattr(self.config, "indic_cache_dir", None),
++        )
++
+         self.task_classifier = task_classifier
+-        self.audio_processor = AudioProcessor()
++        self.audio_processor = AudioProcessor(
++            denoise_enabled=self.config.denoise_enabled,
++        )
+         self._lock = threading.Lock()
+ 
+     def _prepare_audio(self, audio):
+-        a = np.asarray(audio, dtype=np.float32)
+-        if a.ndim == 2:
+-            a = a.mean(axis=0 if a.shape[0] <= 8 and a.shape[1] > a.shape[0] else 1)
+-        elif a.ndim != 1:
++        audio = np.asarray(audio, dtype=np.float32)
++
++        if audio.ndim == 2:
++            if audio.shape[0] <= 8 and audio.shape[1] > audio.shape[0]:
++                audio = audio.mean(axis=0)
++            else:
++                audio = audio.mean(axis=1)
++
++        elif audio.ndim != 1:
+             raise ValueError("Audio must be 1-D mono or 2-D multichannel")
+-        a = np.ascontiguousarray(a.reshape(-1), dtype=np.float32)
+-        if not a.size: raise ValueError("Audio array is empty")
+-        if not np.all(np.isfinite(a)): raise ValueError("Audio contains NaN or infinite values")
+-        if float(np.max(np.abs(a))) > 1.5:
+-            raise ValueError("Expected normalized float32 waveform approximately in [-1, 1]")
+-        return a
++
++        audio = np.ascontiguousarray(audio.reshape(-1), dtype=np.float32)
++
++        if not audio.size:
++            raise ValueError("Audio array is empty")
++
++        if not np.all(np.isfinite(audio)):
++            raise ValueError("Audio contains NaN or infinite values")
++
++        if float(np.max(np.abs(audio))) > 1.5:
++            raise ValueError(
++                "Expected normalized float32 waveform approximately in [-1, 1]"
++            )
++
++        return audio
++
++    def _load_audio_file(self, audio_path):
++        """
++        Read audio without requiring FFmpeg.
++
++        SoundFile handles common WAV/FLAC files. Resampling uses the
++        existing TorchAudio installation.
++        """
++        import soundfile as sf
++
++        audio, sample_rate = sf.read(
++            str(audio_path),
++            dtype="float32",
++            always_2d=True,
++        )
++
++        audio = audio.mean(axis=1)
++
++        if sample_rate != self.config.sample_rate:
++            import torch
++            import torchaudio
++
++            waveform = torch.from_numpy(audio)
++
++            waveform = torchaudio.functional.resample(
++                waveform,
++                orig_freq=sample_rate,
++                new_freq=self.config.sample_rate,
++            )
++
++            audio = waveform.numpy()
++
++        return self._prepare_audio(audio)
+ 
+     def _classify(self, text):
+         if self.task_classifier is None:
+             try:
+                 from app.voice.task_classifier import VoiceTaskClassifier
++
+                 self.task_classifier = VoiceTaskClassifier()
++
+             except Exception:
+                 return "conversation", 0.5, "Default classification"
+-        c = self.task_classifier.classify(text)
+-        return (getattr(c, "task_type", "unknown"), float(getattr(c, "confidence", 0.0)),
+-                str(getattr(c, "reason", "")))
+-
+-    def _run(self, model, source, language, beam):
+-        segments, info = model.transcribe(
+-            source, beam_size=beam, language=language, task=self.config.task,
+-            vad_filter=self.config.vad_filter,
+-            condition_on_previous_text=self.config.condition_on_previous_text,
+-            temperature=self.config.temperature,
+-            initial_prompt=self.config.initial_prompt,
+-            no_speech_threshold=self.config.no_speech_threshold)
+-        texts, out = [], []
+-        # Faster-Whisper returns a lazy generator; consume it exactly once.
+-        for s in segments:
+-            no_speech_prob = getattr(s, "no_speech_prob", None)
+-            if (
+-                no_speech_prob is not None
+-                and no_speech_prob >= self.config.no_speech_threshold
+-            ):
+-                continue
+-            text = (s.text or "").strip()
+-            if text:
+-                texts.append(text)
+-                out.append(TranscriptionSegment(float(s.start), float(s.end), text))
+-        p = getattr(info, "language_probability", None)
+-        duration = getattr(info, "duration", None)
+-        return (" ".join(texts).strip(), getattr(info, "language", None),
+-                float(p) if p is not None else None,
+-                float(duration) if duration is not None else None, tuple(out))
+-
+-    def transcribe(self, audio, *, language=None, beam_size=None):
++
++        result = self.task_classifier.classify(text)
++
++        return (
++            getattr(result, "task_type", "unknown"),
++            float(getattr(result, "confidence", 0.0)),
++            str(getattr(result, "reason", "")),
++        )
++
++    @staticmethod
++    def _resolve_language(language):
++        """
++        Indic-Transcribe-Flex requires an explicit language.
++
++        Hindi and Hinglish use mixed mode. English uses native mode.
++        """
++        selected = (language or "hi").strip().lower()
++
++        if selected == "en":
++            return "en", "native"
++
++        return selected, "mixed"
++
++    def transcribe(
++        self,
++        audio,
++        *,
++        language=None,
++        beam_size=None,
++        mode=None,
++    ):
++        # beam_size is accepted for compatibility with the previous API.
++        del beam_size
++
+         denoise_ms = 0.0
++
+         if isinstance(audio, (str, os.PathLike)):
+             path = Path(audio)
+-            if not path.is_file(): raise FileNotFoundError(f"Audio file not found: {path}")
+-            source, input_duration = str(path), None
++
++            if not path.is_file():
++                raise FileNotFoundError(f"Audio file not found: {path}")
++
++            source = self._load_audio_file(path)
++
+         else:
+             source = self._prepare_audio(audio)
+-            denoise_started = time.perf_counter()
+-            source = self.audio_processor.process(
+-                source,
+-                sample_rate=self.config.sample_rate,
++
++        denoise_started = time.perf_counter()
++
++        # Preserve the existing audio processing stage.
++        source = self.audio_processor.process(
++            source,
++            sample_rate=self.config.sample_rate,
++        )
++
++        source = self._prepare_audio(source)
++
++        denoise_ms = (time.perf_counter() - denoise_started) * 1000
++
++        input_duration = source.size / self.config.sample_rate
++
++        if self.audio_processor.analyze(source).is_silent:
++            logger.info(
++                "STT skipped silent audio | denoise_ms=%.2f",
++                denoise_ms,
+             )
+-            source = self._prepare_audio(source)
+-            denoise_ms = (time.perf_counter() - denoise_started) * 1000
+-            input_duration = source.size / self.config.sample_rate
+-            if self.audio_processor.analyze(source).is_silent:
+-                logger.info(
+-                    "STT skipped silent audio | denoise_ms=%.2f stt_ms=0.00",
+-                    denoise_ms,
+-                )
+-                return None
+-        beam = self.config.beam_size if beam_size is None else beam_size
+-        if beam < 1: raise ValueError("beam_size must be >= 1")
++            return None
++
++        selected_language, selected_mode = self._resolve_language(language)
++
++        if mode is not None:
++            selected_mode = mode
+ 
+         lock = self._lock if self.config.inference_lock else _NullLock()
++
+         with lock:
+             started = time.perf_counter()
+-            model, decision = self.model_manager.get_cpu_model()
+-            print(f"[STT DEBUG] Selected device: {decision.device}")
+-            print(f"[STT DEBUG] Selected model: {decision.model_size}")
+-            print(f"[STT DEBUG] Selection reason: {decision.reason}")
+-            status = getattr(self.model_manager, "status", None)
+-            if callable(status):
+-                print(f"[STT DEBUG] Model manager status: {status()}")
++
++            model = self.model_manager.get_model()
++
++            logger.info(
++                "STT inference started | language=%s mode=%s device=CPU",
++                selected_language,
++                selected_mode,
++            )
++
+             try:
+-                values = self._run(model, source, language or self.config.language, beam)
+-            except Exception as exc:
+-                logger.exception("CPU STT inference failed")
++                output = model.transcribe(
++                    source,
++                    lang=selected_language,
++                    mode=selected_mode,
++                )
++
++            except Exception:
++                logger.exception("Indic-Transcribe-Flex inference failed")
+                 raise
+-            stt_ms = (time.perf_counter() - started) * 1000
++
++            stt_seconds = time.perf_counter() - started
++
+             logger.info(
+-                "STT timings | denoise_ms=%.2f stt_ms=%.2f",
++                "STT timings | denoise_ms=%.2f inference_ms=%.2f",
+                 denoise_ms,
+-                stt_ms,
++                stt_seconds * 1000,
+             )
+ 
+-        text, lang, probability, duration, segments = values
+-        if not text: return None
++        text = (output.get("text") or "").strip()
++        raw_text_length = len(text)
++        normalized = text.upper()
++        invalid_text = (
++            not text
++            or normalized in {"REDACTED", "[REDACTED]", "<REDACTED>"}
++        )
++
++        if invalid_text:
++            logger.warning(
++                "STT rejected invalid transcript | raw_text_length=%d "
++                "raw_sentinel=%s",
++                raw_text_length,
++                normalized in {"REDACTED", "[REDACTED]", "<REDACTED>"},
++            )
++            return None
++
++        segments = tuple(
++            TranscriptionSegment(
++                start=float(chunk.get("start", 0.0)),
++                end=float(chunk.get("end", 0.0)),
++                text=str(chunk.get("text", "")).strip(),
++            )
++            for chunk in output.get("chunks", [])
++            if str(chunk.get("text", "")).strip()
++        )
++
+         task_type, confidence, reason = self._classify(text)
++
+         return TranscriptionResult(
+-            text=text, language=lang, language_probability=probability,
+-            model_size=decision.model_size, device=decision.device,
+-            compute_type=decision.compute_type, selection_reason=decision.reason,
+-            processing_seconds=stt_ms / 1000,
+-            audio_duration_seconds=duration if duration is not None else input_duration,
+-            task_type=task_type, classification_confidence=confidence,
+-            classification_reason=reason, segments=segments)
++            text=text,
++            language=output.get("language", selected_language),
++            language_probability=None,
++            model_size=self.MODEL_NAME,
++            device="cpu",
++            compute_type="int8",
++            selection_reason=(
++                "Indic-Transcribe-Flex OpenVINO INT8; CPU explicitly selected"
++            ),
++            processing_seconds=stt_seconds,
++            audio_duration_seconds=input_duration,
++            task_type=task_type,
++            classification_confidence=confidence,
++            classification_reason=reason,
++            segments=segments,
++        )
+ 
+-    def transcribe_file(self, audio_path, *, language=None, beam_size=None):
+-        return self.transcribe(audio_path, language=language, beam_size=beam_size)
++    def transcribe_file(
++        self,
++        audio_path,
++        *,
++        language=None,
++        beam_size=None,
++        mode=None,
++    ):
++        return self.transcribe(
++            audio_path,
++            language=language,
++            beam_size=beam_size,
++            mode=mode,
++        )
+ 
+     def close(self):
+         self.model_manager.close()
+ 
++
+ class _NullLock:
+-    def __enter__(self): return self
+-    def __exit__(self, *args): return False
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *args):
++        return False
+\ No newline at end of file
+diff --git a/app/voice_v2/tests/test_stt_engine.py b/app/voice_v2/tests/test_stt_engine.py
+index e526a21..58745ec 100644
+--- a/app/voice_v2/tests/test_stt_engine.py
++++ b/app/voice_v2/tests/test_stt_engine.py
+@@ -7,21 +7,33 @@ from app.voice_v2.recognition.model_manager import ModelDecision
+ class FakeModel:
+     def __init__(self, text="Open Chrome"): self.text = text
+     def transcribe(self, audio, **kwargs):
+-        return iter([SimpleNamespace(start=0,end=1.1,text=self.text)]), SimpleNamespace(
+-            language="en",language_probability=.98,duration=1.2)
++        return {
++            "text": self.text,
++            "chunks": [{"start": 0.0, "end": 1.2, "text": self.text}] if self.text else [],
++            "language": kwargs.get("lang", "en"),
++            "mode": kwargs.get("mode", "native"),
++            "seconds": 0.1,
++            "rtf": 0.1,
++        }
+ class FakeManager:
+     def __init__(self, model): self.model=model
+-    def get_model(self): return self.model,ModelDecision("small","cpu","int8","test")
+-    def get_cpu_model(self): return self.model,ModelDecision("small","cpu","int8","fallback")
++    def get_model(self): return self.model
+     def close(self): pass
+ def test_numpy_transcription():
+-    e=SpeechToTextEngine(STTConfig(),FakeManager(FakeModel()))
+-    r=e.transcribe(np.zeros(16000,np.float32))
+-    assert r.text=="Open Chrome" and r.language=="en" and r.audio_duration_seconds==1.2
++    e=SpeechToTextEngine(STTConfig(denoise_enabled=False),FakeManager(FakeModel()))
++    audio=np.zeros(16000,np.float32)
++    audio[4000:12000]=0.05
++    r=e.transcribe(audio, language="en")
++    assert r.text=="Open Chrome" and r.language=="en" and r.audio_duration_seconds==1.0
+     assert len(r.segments)==1
+ def test_empty_transcript():
+     e=SpeechToTextEngine(STTConfig(),FakeManager(FakeModel("")))
+     assert e.transcribe(np.zeros(16000,np.float32)) is None
++def test_rejects_redacted_transcript():
++    e=SpeechToTextEngine(STTConfig(denoise_enabled=False),FakeManager(FakeModel("[REDACTED]")))
++    audio=np.zeros(16000,np.float32)
++    audio[4000:12000]=0.05
++    assert e.transcribe(audio) is None
+ def test_rejects_nan():
+     e=SpeechToTextEngine(STTConfig(),FakeManager(FakeModel()))
+     a=np.zeros(1000,np.float32); a[3]=np.nan
+diff --git a/tests/test_voice_engine_sleep.py b/tests/test_voice_engine_sleep.py
+index 7ca4dcb..21ef34b 100644
+--- a/tests/test_voice_engine_sleep.py
++++ b/tests/test_voice_engine_sleep.py
+@@ -35,11 +35,11 @@ class VoiceEngineSleepTests(unittest.TestCase):
+         self.engine._endpoint.reset.assert_not_called()
+         self.engine._wake_adapter.reset.assert_not_called()
+ 
+-    def test_hibernate_releases_only_the_stt_model_cache(self):
++    def test_hibernate_keeps_the_stt_model_cache_warm(self):
+         self.engine._conversation_active = False
+         self.engine.hibernate()
+ 
+-        self.engine._stt.close.assert_called_once_with()
++        self.engine._stt.close.assert_not_called()
+         self.engine._subscription.close.assert_not_called()
+         self.engine._wake_adapter.reset.assert_not_called()
+         self.engine._audio_service.stop.assert_not_called()
+diff --git a/app/voice_v2/recognition/indic_model_manager.py b/app/voice_v2/recognition/indic_model_manager.py
+new file mode 100644
+index 0000000..a19cc39
+--- /dev/null
++++ b/app/voice_v2/recognition/indic_model_manager.py
+@@ -0,0 +1,128 @@
++import gc
++import importlib.util
++import logging
++import os
++from pathlib import Path
++import threading
++
++
++logger = logging.getLogger(__name__)
++
++DEFAULT_MODEL_DIR = Path(r"D:\Edith\indic-ov\flex")
++DEFAULT_INFERENCE_SCRIPT = Path(r"D:\Edith\indic-ov\inference_openvino.py")
++
++
++class IndicTranscribeModelManager:
++    """
++    Lazy, thread-safe loader for Indic-Transcribe-Flex OpenVINO.
++
++    The model is explicitly compiled for CPU. The LLM can continue using
++    the NVIDIA GPU independently.
++    """
++
++    def __init__(
++        self,
++        model_dir=None,
++        inference_script=None,
++        cpu_threads=6,
++        cache_dir=None,
++    ):
++        self.model_dir = Path(
++            model_dir
++            or os.getenv("EDITH_INDIC_MODEL_DIR", str(DEFAULT_MODEL_DIR))
++        )
++
++        self.inference_script = Path(
++            inference_script
++            or os.getenv(
++                "EDITH_INDIC_INFERENCE_SCRIPT",
++                str(DEFAULT_INFERENCE_SCRIPT),
++            )
++        )
++
++        self.cpu_threads = int(cpu_threads)
++        self.cache_dir = Path(
++            cache_dir
++            or os.getenv("EDITH_INDIC_CACHE_DIR", r"D:\Edith\indic-ov\cache")
++        )
++
++        if self.cpu_threads < 1:
++            raise ValueError("cpu_threads must be >= 1")
++
++        self._model = None
++        self._lock = threading.RLock()
++        self.last_load_error = None
++
++    def _load_class(self):
++        if not self.inference_script.is_file():
++            raise FileNotFoundError(
++                f"Indic inference script not found: {self.inference_script}"
++            )
++
++        spec = importlib.util.spec_from_file_location(
++            "edith_indic_transcribe_openvino",
++            self.inference_script,
++        )
++
++        if spec is None or spec.loader is None:
++            raise ImportError(
++                f"Could not load inference module: {self.inference_script}"
++            )
++
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++
++        return module.IndicTranscribeOV
++
++    def get_model(self):
++        with self._lock:
++            if self._model is not None:
++                return self._model
++
++            if not self.model_dir.is_dir():
++                raise FileNotFoundError(
++                    f"Indic model directory not found: {self.model_dir}"
++                )
++
++            try:
++                model_class = self._load_class()
++
++                # Explicit CPU selection. No GPU fallback is permitted.
++                self._model = model_class(
++                    model_dir=self.model_dir,
++                    device="CPU",
++                    num_threads=self.cpu_threads,
++                    cache_dir=str(self.cache_dir),
++                )
++
++                self.last_load_error = None
++
++                logger.info(
++                    "Indic-Transcribe-Flex loaded | device=CPU threads=%d",
++                    self.cpu_threads,
++                )
++
++                return self._model
++
++            except Exception as exc:
++                self.last_load_error = f"{type(exc).__name__}: {exc}"
++                logger.exception("Failed to load Indic-Transcribe-Flex")
++                raise
++
++    def status(self):
++        with self._lock:
++            return {
++                "loaded": self._model is not None,
++                "model": "indic-transcribe-flex-openvino-int8",
++                "device": "CPU",
++                "cpu_threads": self.cpu_threads,
++                "model_dir": str(self.model_dir),
++                "inference_script": str(self.inference_script),
++                "cache_dir": str(self.cache_dir),
++                "last_load_error": self.last_load_error,
++            }
++
++    def close(self):
++        with self._lock:
++            self._model = None
++            gc.collect()
+\ No newline at end of file
+diff --git a/indic-ov/inference_openvino.py b/indic-ov/inference_openvino.py
+new file mode 100644
+index 0000000..9c26dbc
+--- /dev/null
++++ b/indic-ov/inference_openvino.py
+@@ -0,0 +1,300 @@
++"""Speech-to-text with the OpenVINO int8 conversions of Indic-Transcribe-Flex / -Core.
++
++Built with Indic-Transcribe-Flex / Indic-Transcribe-Core from Bodhan AI / AI4Bharat.
++Unofficial community conversion; licensed under the Indic Open Model License v1.0 (see LICENSE).
++
++Usage:
++    python inference_openvino.py audio.wav --model-dir flex --lang hi --mode mixed
++    python inference_openvino.py speech.mp3 --model-dir core --lang mr
++
++  --model-dir  flex (Hindi/Marathi with English words kept in Latin script via --mode mixed) or core
++  --lang       as bgc bhb bho bn brx doi en gu hi hne kn kok ks mai ml mni mr ne or pa sa sat sd ta te ur
++  --mode       native (all native script) | mixed (Flex: English words in Latin script) | romanised
++  --device     CPU (default; fastest in our tests) | GPU | AUTO
++
++Needs: openvino>=2025, numpy, sentencepiece, safetensors, torch (STFT front-end) and torchaudio
++(resampling); ffmpeg on PATH to read audio/video files.
++The pipeline mirrors the official model code: 128-bin log-mel front-end, a 10-token prompt,
++greedy decoding with a K/V-cached decoder, long audio cut at pauses into <= 30 s pieces, and a
++guard that re-splits pieces whose output loops. No timestamps (use a forced aligner for those).
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++
++SR = 16000
++MODES = {"native": (False, False), "mixed": (True, False), "romanised": (False, True), "romanized": (False, True)}
++LANGS = ("as", "bgc", "bhb", "bho", "bn", "brx", "doi", "en", "gu", "hi", "hne", "kn", "kok", "ks", "mai",
++         "ml", "mni", "mr", "ne", "or", "pa", "sa", "sat", "sd", "ta", "te", "ur")
++LOOP_REPETITION, LOOP_MIN_WORDS, MAX_NEW_TOKENS = 0.5, 20, 512
++
++
++class Tokenizer:
++    def __init__(self, d: Path):
++        import sentencepiece as spm
++        self.spl = spm.SentencePieceProcessor(model_file=str(d / "tokenizer_spl_tokens.model"))
++        self.multi = spm.SentencePieceProcessor(model_file=str(d / "tokenizer_multilingual.model"))
++        self.spl_size = self.spl.get_piece_size()
++        self.vocab = self.spl_size + self.multi.get_piece_size()
++        tid = self.spl.piece_to_id
++        self.pad, self.eos = tid("<pad>"), tid("<|endoftext|>")
++        self.base = [tid(p) for p in ("<|startofcontext|>", "<|startoftranscript|>", "<|emo:undefined|>",
++                                      "<|en|>", "<|en|>", "<|pnc|>", "<|noitn|>", "<|noromanized|>",
++                                      "<|notimestamp|>", "<|nodiarize|>")]
++        self.itn, self.rom = tid("<|itn|>"), tid("<|romanized|>")
++        self._lang = tid
++
++    def prompt(self, lang: str, mode: str = "native") -> list[int]:
++        lid = self._lang(f"<|{lang}|>")
++        if lid == 0:
++            raise ValueError(f"unsupported language {lang!r}")
++        p = list(self.base)
++        p[3] = p[4] = lid
++        itn, rom = MODES[mode]
++        if itn:
++            p[6] = self.itn
++        if rom:
++            p[7] = self.rom
++        return p
++
++    def decode(self, ids: list[int]) -> str:
++        pieces = [self.spl.id_to_piece(i) if i < self.spl_size else self.multi.id_to_piece(i - self.spl_size)
++                  for i in ids if 0 <= i < self.vocab]
++        return "".join(pieces).replace("▁", " ").strip()
++
++
++class Features:
++    def __init__(self, d: Path):
++        from safetensors.numpy import load_file
++        t = load_file(str(d / "feature_extractor.safetensors"))
++        self.fb = t["fb"].astype(np.float32)[0]          # (128, 257) mel filterbank from the checkpoint
++        self.window = t["window"].astype(np.float32)     # (400,) Hann window from the checkpoint
++
++    def __call__(self, wav: np.ndarray) -> np.ndarray:
++        import torch
++        n = len(wav)
++        if n < SR:  # pad to 1 s, centred, like training
++            buf = np.zeros(SR, np.float32)
++            off = round((SR - n) / 2)
++            buf[off:off + n] = wav
++            wav, n = buf, SR
++        x = torch.from_numpy(wav.astype(np.float32))[None]
++        x = torch.cat((x[:, :1], x[:, 1:] - 0.97 * x[:, :-1]), dim=1)
++        s = torch.stft(x, n_fft=512, hop_length=160, win_length=400, window=torch.from_numpy(self.window),
++                       center=True, return_complex=True)
++        p = torch.view_as_real(s).pow(2).sum(-1)
++        m = torch.log(torch.matmul(torch.from_numpy(self.fb), p) + 2.0 ** -24)
++        t = n // 160 + 1
++        m = m[..., :t]
++        mean = m.mean(dim=2, keepdim=True)
++        std = torch.sqrt(((m - mean) ** 2).sum(dim=2, keepdim=True) / (t - 1)) + 1e-5
++        return ((m - mean) / std).numpy().astype(np.float32)   # (1, 128, T)
++
++
++class OVModel:
++    """Three OpenVINO graphs: encoder, cross-attention K/V (once per clip), cached decoder step."""
++
++    def __init__(
++        self,
++        d: Path,
++        device: str = "CPU",
++        cache_dir: str | None = None,
++        num_threads: int = 6,
++    ):
++        import openvino as ov
++
++        core = ov.Core()
++
++        if device.upper() == "CPU":
++            core.set_property(
++                "CPU",
++                {"INFERENCE_NUM_THREADS": int(num_threads)},
++            )
++
++        if cache_dir:
++            core.set_property({"CACHE_DIR": cache_dir})
++
++        conf = {"PERFORMANCE_HINT": "LATENCY"}
++
++        self.enc = core.compile_model(str(d / "encoder.xml"), device, conf)
++        self.ckv = core.compile_model(str(d / "cross_kv.xml"), device, conf)
++        self.dec = core.compile_model(str(d / "decoder.xml"), device, conf)
++
++        self.req = self.dec.create_infer_request()
++
++        c = json.loads((d / "config.json").read_text(encoding="utf-8"))
++        self.L, self.H = c["decoder_layers"], c["decoder_attention_heads"]
++        self.DK = c["d_model"] // self.H
++
++    def greedy(self, feats: np.ndarray, prompt: list[int], stop: set[int], max_new: int) -> list[int]:
++        states = self.enc(feats)[0]
++        kv = self.ckv(states)
++        ck, cv = kv[0], kv[1]
++        pk = np.zeros((self.L, 1, self.H, 0, self.DK), np.float32)
++        pv = pk.copy()
++        out: list[int] = []
++        feed, pos = np.array([prompt], np.int64), 0
++        for _ in range(max_new):
++            r = self.req.infer({"input_ids": feed, "start_pos": np.array([pos], np.int64),
++                                "past_k": pk, "past_v": pv, "cross_k": ck, "cross_v": cv})
++            logits, pk, pv = r[0], r[1], r[2]
++            nxt = int(np.argmax(logits[0]))
++            if nxt in stop or len(prompt) + len(out) >= 1023:
++                break
++            out.append(nxt)
++            pos += feed.shape[1]
++            feed = np.array([[nxt]], np.int64)
++        return out
++
++
++class IndicTranscribeOV:
++    def __init__(
++        self,
++        model_dir: str | Path,
++        device: str = "CPU",
++        cache_dir: str | None = None,
++        num_threads: int = 6,
++    ):
++        d = Path(model_dir)
++
++        self.tok = Tokenizer(d)
++        self.fe = Features(d)
++
++        self.model = OVModel(
++            d,
++            device=device,
++            cache_dir=cache_dir,
++            num_threads=num_threads,
++        )
++    def _once(self, wav, lang, mode):
++        ids = self.model.greedy(self.fe(wav), self.tok.prompt(lang, mode), {self.tok.eos, self.tok.pad}, MAX_NEW_TOKENS)
++        return self.tok.decode(ids)
++
++    def _guarded(self, wav, lang, mode, depth=0):
++        text = self._once(wav, lang, mode)
++        words = text.split()
++        if not (len(words) >= LOOP_MIN_WORDS and _repetition(words) > LOOP_REPETITION):
++            return text
++        if depth >= 2 or len(wav) < 4 * SR:
++            return " ".join(_collapse_repeats(words))
++        half = len(wav) / SR / 2
++        parts = split_on_silence(wav, target=half, hard_max=half + 2.0)
++        if len(parts) < 2:
++            m = len(wav) // 2
++            parts = [(0, m), (m, len(wav))]
++        return " ".join(t for t in (self._guarded(wav[a:b], lang, mode, depth + 1).strip()
++                                    for a, b in parts if b - a >= 1600) if t)
++
++    def transcribe(self, wav: np.ndarray, lang: str, mode: str = "native") -> dict:
++        if lang not in LANGS:
++            raise ValueError(f"lang must be one of {LANGS}")
++        t0 = time.time()
++        chunks = [{"start": round(a / SR, 3), "end": round(b / SR, 3), "text": self._guarded(wav[a:b], lang, mode).strip()}
++                  for a, b in split_on_silence(wav) if b - a >= 1600]
++        dt = time.time() - t0
++        return {"text": " ".join(c["text"] for c in chunks if c["text"]), "chunks": chunks, "language": lang,
++                "mode": mode, "seconds": round(dt, 2), "rtf": round(dt / max(len(wav) / SR, 1e-6), 3)}
++
++
++def _repetition(words, n=4):
++    grams = [tuple(words[i:i + n]) for i in range(len(words) - n + 1)]
++    return (len(grams) - len(set(grams))) / max(1, len(grams))
++
++
++def _collapse_repeats(words, keep=2, max_n=4):
++    out = list(words)
++    for n in range(1, max_n + 1):
++        res, i = [], 0
++        while i < len(out):
++            gram, j, reps = out[i:i + n], i + n, 1
++            while len(gram) == n and out[j:j + n] == gram:
++                reps += 1
++                j += n
++            if reps > keep:
++                res.extend(gram * keep)
++                i = j
++            else:
++                res.append(out[i])
++                i += 1
++        out = res
++    return out
++
++
++def split_on_silence(wav: np.ndarray, target=25.0, hard_max=30.0, win_ms=30.0, rel_db=25.0, min_sil=0.25):
++    """<= hard_max s pieces, cut in the middle of pauses near `target` (as the official long_form.py)."""
++    n = len(wav)
++    if n <= int(hard_max * SR):
++        return [(0, n)]
++    hop = max(1, int(SR * win_ms / 1000))
++    fr = wav[: (n // hop) * hop].reshape(-1, hop)
++    db = 20 * np.log10(np.sqrt(np.maximum((fr ** 2).mean(1), 1e-12)))
++    quiet = db < db.max() - rel_db
++    runs, start = [], None
++    for i, q in enumerate(quiet):
++        if q and start is None:
++            start = i
++        elif not q and start is not None:
++            runs.append((start, i))
++            start = None
++    if start is not None:
++        runs.append((start, len(quiet)))
++    cuts = [((a + b) // 2) * hop for a, b in runs if (b - a) >= int(min_sil * SR / hop)]
++    segs, pos = [], 0
++    while n - pos > int(hard_max * SR):
++        lo, hi, ideal = pos + int(5 * SR), pos + int(hard_max * SR), pos + int(target * SR)
++        usable = [c for c in cuts if lo < c < hi]
++        cut = min(usable, key=lambda c: abs(c - ideal)) if usable else hi
++        segs.append((pos, cut))
++        pos = cut
++    if pos < n:
++        segs.append((pos, n))
++    return segs
++
++
++def load_audio(path: str | Path, ffmpeg: str = "ffmpeg", ffprobe: str = "ffprobe") -> np.ndarray:
++    """Mono 16 kHz float32: decode at the native rate with ffmpeg, resample with torchaudio
++    (sinc_interp_hann, the model's training resampler)."""
++    import torch
++    import torchaudio
++    sr = int(json.loads(subprocess.run([ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries",
++                                        "stream=sample_rate", "-of", "json", str(path)], capture_output=True,
++                                       text=True, check=True).stdout)["streams"][0]["sample_rate"])
++    raw = subprocess.run([ffmpeg, "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", str(sr),
++                          "-f", "f32le", "-"], capture_output=True, check=True).stdout
++    wav = torch.from_numpy(np.frombuffer(raw, np.float32).copy())
++    if sr != SR:
++        wav = torchaudio.functional.resample(wav, sr, SR)
++    return wav.numpy()
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("audio", type=Path)
++    ap.add_argument("--model-dir", required=True, help="the flex/ or core/ folder of this repo")
++    ap.add_argument("--lang", required=True, choices=LANGS)
++    ap.add_argument("--mode", default="native", choices=sorted(MODES))
++    ap.add_argument("--device", default="CPU")
++    ap.add_argument("--ffmpeg", default="ffmpeg")
++    ap.add_argument("--ffprobe", default="ffprobe")
++    a = ap.parse_args()
++    if hasattr(sys.stdout, "reconfigure"):
++        sys.stdout.reconfigure(encoding="utf-8")
++    t0 = time.time()
++    asr = IndicTranscribeOV(a.model_dir, a.device)
++    load_s = time.time() - t0
++    wav = load_audio(a.audio, a.ffmpeg, a.ffprobe)
++    r = asr.transcribe(wav, a.lang, a.mode)
++    print(f"[{Path(a.model_dir).name} {a.device}] load {load_s:.1f} s, {len(wav) / SR:.1f} s audio in {r['seconds']} s (RTF {r['rtf']})")
++    print(r["text"])
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/docs/INDIC_OPENVINO_INTEGRATION.md b/docs/INDIC_OPENVINO_INTEGRATION.md
+new file mode 100644
+index 0000000..640f527
+--- /dev/null
++++ b/docs/INDIC_OPENVINO_INTEGRATION.md
+@@ -0,0 +1,162 @@
++# Indic-Transcribe-Flex OpenVINO Integration
++
++## Selection
++
++Indic-Transcribe-Flex was selected for its Indic language coverage and
++Hinglish-aware mixed-script mode. The OpenVINO INT8 conversion is used to keep
++speech recognition on the CPU and reserve the NVIDIA GPU for the existing LLM.
++The conversion is from `omkar9896/indic-transcribe-openvino-int8`; the original
++model is `bodhan-ai/indic-transcribe-flex`.
++
++## Local layout
++
++```text
++indic-ov/
++  inference_openvino.py
++  flex/
++    encoder.xml
++    encoder.bin
++    cross_kv.xml
++    cross_kv.bin
++    decoder.xml
++    decoder.bin
++    config.json
++    feature_extractor.safetensors
++    tokenizer_spl_tokens.model
++    tokenizer_multilingual.model
++docs/INDIC_OPENVINO_INTEGRATION.md
++```
++
++Some filename names and auxiliary model files may vary with the conversion
++package. The integration expects the listed XML, safetensors, and tokenizer
++files under `indic-ov/flex`.
++
++## Environment
++
++Use the EDITH virtual environment on Windows:
++
++```powershell
++.venv\Scripts\python.exe -m pip install openvino numpy torch torchaudio safetensors sentencepiece soundfile
++```
++
++FFmpeg is not required for NumPy or WAV inputs. OpenVINO must be at least 2025
++for the supplied inference interface.
++
++Optional environment variables:
++
++```text
++EDITH_INDIC_MODEL_DIR
++EDITH_INDIC_INFERENCE_SCRIPT
++EDITH_INDIC_CACHE_DIR
++EDITH_DENOISE_ENABLED
++```
++
++The defaults are `D:\Edith\indic-ov\flex`,
++`D:\Edith\indic-ov\inference_openvino.py`, and
++`D:\Edith\indic-ov\cache`.
++
++## Loading and compilation
++
++`IndicTranscribeModelManager` is lazy and thread-safe. The first transcription
++loads the inference module and creates an `IndicTranscribeOV` instance:
++
++- Encoder, cross-attention K/V, and decoder graphs compile for `CPU`.
++- `INFERENCE_NUM_THREADS` defaults to 6.
++- `PERFORMANCE_HINT=LATENCY` is used.
++- OpenVINO caching is enabled through `CACHE_DIR`.
++- One model instance is retained across conversation turns and hibernation.
++- Final `VoiceEngine.close()` unloads the model.
++
++Compiled cache generation and model compilation can increase the first
++transcription. Subsequent transcriptions reuse the compiled model.
++
++## Audio preprocessing
++
++STT accepts mono float32 audio at 16 kHz. Two-dimensional arrays are collapsed
++to mono. Files are read with SoundFile and resampled when necessary. The model
++pipeline uses a 128-bin log-mel representation and then splits long utterances
++at pauses into pieces no longer than 30 seconds.
++
++GTCRN is post-utterance audio processing, not part of the microphone callback.
++It is enabled by default but can be disabled with
++`EDITH_DENOISE_ENABLED=false`. Invalid enhancement output falls back to raw
++audio. Wake-word blocks always remain raw and are not published through GTCRN.
++
++## Language and mode routing
++
++- `en` uses native mode.
++- Hindi and non-English routing use mixed mode.
++- An explicit `mode=native|mixed|romanised|romanized` overrides routing.
++- Mixed mode keeps English words in Latin script.
++- Native mode uses native scripts.
++- Romanised mode returns romanized text.
++
++The public `STTConfig.language` field remains available for compatibility.
++Voice orchestration should pass `language="en"` for English and `language="hi"`
++for Hindi/Hinglish.
++
++## Invalid transcript handling
++
++The raw model result is retained only for processing and is never passed
++directly to the LLM. Empty text and exact/space-trimmed variants
++`REDACTED`, `[REDACTED]`, and `<REDACTED>` return no transcription. VoiceEngine
++converts this no-transcription result to `{"text": ""}` while keeping the
++conversation active. The existing `TranscriptionResult` contract is preserved
++for valid results.
++
++Raw output is logged only as length/sentinel metadata, not full private
++conversation text. Detailed diagnostics are controlled by normal logging
++levels.
++
++## Pipeline integration
++
++1. AudioInputService publishes immutable 16 kHz mono float32 chunks.
++2. WakeWordAdapter consumes raw subscription chunks.
++3. Endpointing builds one completed utterance.
++4. SpeechToTextEngine validates, optionally denoises, and measures audio.
++5. The model manager lazily returns the cached CPU model.
++6. Inference returns dict output and valid text becomes TranscriptionResult.
++7. VoiceEngine serializes only valid payloads for conversation handling.
++
++## Benchmark results
++
++Measured on the EDITH Windows environment with the existing recordings:
++
++| Recording | Duration | Warm integrated STT time |
++|---|---:|---:|
++| English | 10.688 s | 8.99 s |
++| Hindi | 18.901 s | 3.86 s |
++| Hinglish | 19.627 s | 5.47 s |
++
++The first English run took 14.64 seconds in the same process; warm subsequent
++runs showed lower latency. The Hindi and Hinglish runs used the already-loaded
++model. These measurements include integrated preprocessing and inference, not
++microphone endpointing. GTCRN attempted enhancement but fell back to raw audio
++during verification because its output was invalid for the supplied model path.
++
++Hardware: Intel i5-11400H, 16 GB RAM, Windows 11, NVIDIA RTX 3050 4 GB
++(reserved for the LLM). STT and GTCRN use CPU.
++
++## Reproduction
++
++```powershell
++cd /d D:\Edith
++.venv\Scripts\python.exe test_indic_stt.py
++.venv\Scripts\python.exe -m pytest app\voice_v2\tests tests\test_voice_engine_sleep.py -q
++```
++
++Set `PYTHONUTF8=1` if a Windows console does not display Indic text:
++
++```powershell
++$env:PYTHONUTF8="1"
++.venv\Scripts\python.exe test_indic_stt.py
++```
++
++## Known limitations
++
++- No live microphone benchmark was run in this session.
++- Streaming GTCRN is not enabled because the offline denoiser processes
++  completed utterances and could compete with STT CPU work.
++- The first OpenVINO compile and cache population remains slower than warm runs.
++- Hindi/Hinglish accuracy may vary with quiet speech, clipping, and room noise.
++- The model does not expose word timestamps in this integration.
