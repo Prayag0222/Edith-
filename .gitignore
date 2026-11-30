@@ -22,3 +22,13 @@ models/*
 !models/llm/
 models/llm/*
 !models/llm/Modelfile
+
+# Large voice models, binaries, and OpenVINO caches
+*.onnx
+*.bin
+*.blob
+indic-ov/
+flex/
+models/stt/
+models/tts/
+"@
