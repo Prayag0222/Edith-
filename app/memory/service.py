@@ -3,6 +3,8 @@ import logging
 import time
 from zoneinfo import ZoneInfo
 
+from app.memory.database import initialize_database
+from app.memory.backup import schedule_backup
 from app.memory.embeddings import EmbeddingService
 from app.memory.search import (
     index_messages as index_all_messages,
@@ -63,6 +65,8 @@ def _memory_terms(text: str) -> set[str]:
 class MemoryService:
 
     def __init__(self):
+        initialize_database()
+        schedule_backup()
         self.embedding_service = EmbeddingService()
         self.structured_memory = StructuredMemoryService()
 

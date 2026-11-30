@@ -10,6 +10,23 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings:
+    EDITH_DB_PATH: str = (
+        os.getenv("EDITH_DB_PATH", "").strip()
+        or "D:/Edith_Data/edith_memory.db"
+    )
+    EDITH_CLOUD_BACKUP_ENABLED: bool = os.getenv(
+        "EDITH_CLOUD_BACKUP_ENABLED",
+        "false",
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    EDITH_CLOUD_BACKUP_DIR: str = os.getenv(
+        "EDITH_CLOUD_BACKUP_DIR",
+        "",
+    ).strip()
+    EDITH_CLOUD_BACKUP_KEEP: int = max(
+        1,
+        int(os.getenv("EDITH_CLOUD_BACKUP_KEEP", "10")),
+    )
+
     APP_NAME = os.getenv("EDITH_APP_NAME", "EDITH")
     OLLAMA_BASE_URL = os.getenv(
         "OLLAMA_BASE_URL",
