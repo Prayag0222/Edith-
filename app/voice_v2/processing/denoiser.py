@@ -71,19 +71,28 @@ class _GTCRNDenoiser:
             try:
                 result = self._model(samples, sample_rate)
                 enhanced = np.asarray(
-                    result.samples,
+                    getattr(result, "samples", result),
                     dtype=np.float32,
                 ).reshape(-1)
+                if enhanced.size != samples.size:
+                    if enhanced.size > samples.size:
+                        enhanced = enhanced[:samples.size]
+                    else:
+                        return samples
                 if (
-                    result.sample_rate != SAMPLE_RATE
+                    getattr(result, "sample_rate", SAMPLE_RATE) != SAMPLE_RATE
                     or not enhanced.size
-                    or enhanced.size != samples.size
                     or not np.all(np.isfinite(enhanced))
                 ):
-                    logger.warning(
-                        "GTCRN returned invalid audio; using raw audio"
-                    )
                     return samples
+                enhanced = np.nan_to_num(
+                    enhanced,
+                    copy=False,
+                    nan=0.0,
+                    posinf=1.0,
+                    neginf=-1.0,
+                ).astype(np.float32, copy=False)
+                enhanced = np.clip(enhanced, -1.0, 1.0)
                 source_rms = float(np.sqrt(np.mean(samples * samples)))
                 enhanced_rms = float(np.sqrt(np.mean(enhanced * enhanced)))
                 source_peak = float(np.max(np.abs(samples)))
@@ -91,13 +100,10 @@ class _GTCRNDenoiser:
                 if (
                     source_rms > 0.002
                     and (
-                        enhanced_rms < source_rms * 0.35
-                        or enhanced_peak < source_peak * 0.35
+                        enhanced_rms < source_rms * 0.08
+                        or enhanced_peak < source_peak * 0.08
                     )
                 ):
-                    logger.debug(
-                        "GTCRN over-attenuated audio; using raw audio"
-                    )
                     return samples
                 return enhanced
             except Exception:

@@ -15,16 +15,16 @@ class EndpointConfig:
 
     pre_roll_seconds: float = 0.5
 
-    start_threshold: float = 0.55
-    continue_threshold: float = 0.35
+    start_threshold: float = 0.58
+    continue_threshold: float = 0.38
 
     start_confirm_ms: int = 64
 
     # Short commands should finish relatively quickly.
-    end_silence_ms: int = 1000
+    end_silence_ms: int = 700
 
     # Longer speech should tolerate natural thinking/breathing pauses.
-    long_speech_end_silence_ms: int = 3500
+    long_speech_end_silence_ms: int = 1000
 
     # Switch to long-speech endpointing after this much actual speech.
     adaptive_after_speech_ms: int = 1200
@@ -34,6 +34,9 @@ class EndpointConfig:
     max_utterance_seconds: float = 600.0
 
     adaptive_endpointing: bool = True
+
+    near_field_rms_floor: float = 0.004
+    tts_active: bool = False
 
     def __post_init__(self):
         if self.sample_rate not in (8000, 16000):
@@ -103,6 +106,31 @@ class AdaptiveEndpointDetector:
         self._speech_samples = 0
 
         self._started_at = 0.0
+        self._active_started_monotonic = 0.0
+        self._active_started_monotonic = 0.0
+
+        self._noise_floor = 0.001
+        self._noise_floor_samples = 0
+        self._low_rms_silence_reset = False
+
+    def set_tts_active(self, active: bool) -> None:
+        self.config = EndpointConfig(
+            sample_rate=self.config.sample_rate,
+            pre_roll_seconds=self.config.pre_roll_seconds,
+            start_threshold=self.config.start_threshold,
+            continue_threshold=self.config.continue_threshold,
+            start_confirm_ms=self.config.start_confirm_ms,
+            end_silence_ms=self.config.end_silence_ms,
+            long_speech_end_silence_ms=self.config.long_speech_end_silence_ms,
+            adaptive_after_speech_ms=self.config.adaptive_after_speech_ms,
+            min_utterance_ms=self.config.min_utterance_ms,
+            max_utterance_seconds=self.config.max_utterance_seconds,
+            adaptive_endpointing=self.config.adaptive_endpointing,
+            near_field_rms_floor=self.config.near_field_rms_floor,
+            tts_active=bool(active),
+        )
+        if active:
+            self.reset()
 
     @property
     def is_speaking(self) -> bool:
@@ -121,6 +149,7 @@ class AdaptiveEndpointDetector:
         self._speech_samples = 0
 
         self._started_at = 0.0
+        self._active_started_monotonic = 0.0
 
         self.vad.reset()
 
@@ -181,7 +210,38 @@ class AdaptiveEndpointDetector:
         self._pending_audio = combined[complete_samples:].copy()
 
         for index, frame in enumerate(frames):
+            if getattr(self.config, "tts_active", False):
+                self._pending_audio = combined[(index + 1) * frame_size:].copy()
+                continue
 
+            rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
+            if rms < self.config.near_field_rms_floor:
+                self._start_confirm_samples = 0
+                self._noise_floor_samples += frame.size
+                if not self._active:
+                    continue
+                self._silence_samples += frame.size
+                if (
+                    self._utterance
+                    and self._silence_samples
+                    >= self._effective_end_silence_samples()
+                    and self._utterance.duration_seconds * 1000
+                    >= self.config.min_utterance_ms
+                ):
+                    self._pending_audio = combined[
+                        (index + 1) * frame_size:
+                    ].copy()
+                    return self._finish("silence")
+                if (
+                    self._utterance
+                    and self._silence_samples
+                    >= self._effective_end_silence_samples()
+                    and self._utterance.duration_seconds * 1000
+                    < self.config.min_utterance_ms
+                ):
+                    self._reset_after_short_noise()
+                    continue
+                continue
             probabilities = self.vad.process(frame)
 
             if not probabilities:
@@ -278,6 +338,7 @@ class AdaptiveEndpointDetector:
         self._active = True
 
         self._started_at = time.monotonic()
+        self._active_started_monotonic = self._started_at
 
         self._utterance = AudioAccumulator(
             sample_rate=self.config.sample_rate,
@@ -330,6 +391,7 @@ class AdaptiveEndpointDetector:
         self._speech_samples = 0
 
         self._started_at = 0.0
+        self._active_started_monotonic = 0.0
 
         self.vad.reset()
         self.pre_roll.clear()

@@ -9,7 +9,9 @@ from app.core.config import settings
 from app.core.identity import EDITH_IDENTITY
 from app.core.behavior import EDITH_BEHAVIOR
 from llm.online_client import OnlineLLMClient
-from app.tools.registry import TOOL_SCHEMAS, execute_tool
+from app.tools.registry import get_tool_schemas, execute_tool
+from app.tools.orchestrator import ToolOrchestrator
+from app.tools.registry import registry, orchestrator
 
 
 logger = logging.getLogger(__name__)
@@ -161,6 +163,37 @@ COMMUNICATION RULES
                     logger.info("Ollama fallback skipped; online LLM completed")
                     return
 
+        latest_user_query = ""
+        for message in reversed(chat_messages):
+            if message.get("role") == "user":
+                latest_user_query = str(message.get("content", ""))
+                break
+
+        fast_result = orchestrator.fast_route(latest_user_query)
+        if fast_result is not None:
+            if fast_result.get("ok"):
+                command = str(latest_user_query).lower()
+                if "volume" in command or "mute" in command:
+                    yield "Done."
+                    return
+                if "brightness" in command:
+                    yield "Done."
+                    return
+                if "on my screen" in command:
+                    text = str(fast_result.get("text", "")).strip()
+                    active = fast_result.get("active_window", {})
+                    title = active.get("title") if isinstance(active, dict) else None
+                    if text:
+                        yield text[:500]
+                    elif title:
+                        yield f"I see {title}."
+                    else:
+                        yield "I captured the screen."
+                    return
+                if "open" in command or "launch" in command or "play" in command:
+                    yield "Done."
+                    return
+
         data = {
             "model": self.model,
             "messages": chat_messages,
@@ -170,7 +203,7 @@ COMMUNICATION RULES
                 "num_ctx": 2048,
                 "temperature": 0.72,
             },
-            "tools": TOOL_SCHEMAS,
+            "tools": get_tool_schemas(latest_user_query),
         }
 
         received_content = False
@@ -243,6 +276,7 @@ COMMUNICATION RULES
                     "content": "",
                     "tool_calls": tool_calls,
                 })
+                executed_calls = set()
                 for call in tool_calls:
                     function = call.get("function", {})
                     name = function.get("name", "")
@@ -252,12 +286,33 @@ COMMUNICATION RULES
                             arguments = json.loads(arguments)
                         except json.JSONDecodeError:
                             arguments = {}
+                    call_key = (name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
+                    if call_key in executed_calls:
+                        continue
+                    executed_calls.add(call_key)
+                    if name == "open_application" and arguments.get("app_name", "").lower() == "chrome":
+                        if any(
+                            previous_name in {"google_search", "play_youtube", "search_youtube", "open_url", "open_website"}
+                            for previous_name in (
+                                c.get("function", {}).get("name", "")
+                                for c in tool_calls
+                            )
+                        ):
+                            continue
                     result = execute_tool(name, arguments)
                     chat_messages.append({
                         "role": "tool",
                         "content": result,
                     })
 
+                chat_messages.append({
+                    "role": "system",
+                    "content": (
+                        "Summarize tool results in 1-2 short spoken sentences only. "
+                        "Report real success or failure truthfully. "
+                        "Do not read raw URLs or markdown, and do not claim an action happened unless the tool result says so."
+                    ),
+                })
                 follow_up = {
                     "model": self.model,
                     "messages": chat_messages,
