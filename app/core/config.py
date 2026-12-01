@@ -48,7 +48,7 @@ class Settings:
     )
     STARTUP_GREETING = os.getenv(
         "EDITH_STARTUP_GREETING",
-        "EDITH is online. All systems are ready.",
+        "Hii Prayag I am Edith, your personal AI assistant.",
     )
 
     OLLAMA_THINK = os.getenv(

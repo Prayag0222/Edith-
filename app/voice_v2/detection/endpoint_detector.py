@@ -1,12 +1,20 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import logging
+from pathlib import Path
 import time
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 
 from app.voice_v2.core.audio_buffer import AudioRingBuffer, AudioAccumulator
+from app.voice_v2.core.interfaces import audio_buffer
 from .silero_vad import SileroVAD
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +32,8 @@ class EndpointConfig:
     end_silence_ms: int = 700
 
     # Longer speech should tolerate natural thinking/breathing pauses.
-    long_speech_end_silence_ms: int = 1000
+    long_speech_end_silence_ms: int = 1800
+    adaptive_pause_end_silence_ms: int = 2000
 
     # Switch to long-speech endpointing after this much actual speech.
     adaptive_after_speech_ms: int = 1200
@@ -37,6 +46,7 @@ class EndpointConfig:
 
     near_field_rms_floor: float = 0.004
     tts_active: bool = False
+    smart_turn_model_path: str | None = None
 
     def __post_init__(self):
         if self.sample_rate not in (8000, 16000):
@@ -56,6 +66,9 @@ class EndpointConfig:
 
         if self.long_speech_end_silence_ms <= 0:
             raise ValueError("long_speech_end_silence_ms must be positive")
+
+        if self.adaptive_pause_end_silence_ms < self.end_silence_ms:
+            raise ValueError("adaptive_pause_end_silence_ms cannot be shorter than end_silence_ms")
 
         if self.adaptive_after_speech_ms < 0:
             raise ValueError("adaptive_after_speech_ms cannot be negative")
@@ -78,12 +91,103 @@ class SpeechSegment:
         return self.audio.size / self.sample_rate
 
 
+class _OnnxSmartTurnV3:
+    """Lazy ONNX hook; unsupported model layouts fall back to adaptive VAD."""
+
+    def __init__(self, model_path: str | Path):
+        self.model_path = Path(model_path)
+        self._session: Any = None
+        self._attempted = False
+        self._input: Any = None
+        self._warning_logged = False
+
+    def _warn_once(self, message: str, *args) -> None:
+        if not self._warning_logged:
+            self._warning_logged = True
+            logger.warning(message, *args)
+
+    def _load(self) -> bool:
+        if self._attempted:
+            return self._session is not None
+        self._attempted = True
+        if not self.model_path.is_file():
+            return False
+        try:
+            import onnxruntime as ort
+
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            self._session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+            inputs = self._session.get_inputs()
+            if len(inputs) != 1:
+                raise ValueError("Smart Turn ONNX model must have one audio input")
+            self._input = inputs[0]
+            logger.info("Smart Turn v3 model loaded lazily on CPU")
+            return True
+        except Exception as exc:
+            self._session = None
+            self._warn_once("Smart Turn v3 unavailable; using adaptive VAD: %s", exc)
+            return False
+
+    def is_turn_complete(self, audio: np.ndarray) -> bool | None:
+        if not self._load() or self._session is None or self._input is None:
+            return None
+        try:
+            session = self._session
+            input_node = self._input
+            shape = input_node.shape
+            target_size = (
+                int(shape[-1])
+                if shape and isinstance(shape[-1], int) and shape[-1] > 0
+                else 128000
+            )
+            samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+            window = np.zeros(target_size, dtype=np.float32)
+            count = min(samples.size, target_size)
+            if count:
+                window[-count:] = samples[-count:]
+
+            rank = len(shape)
+            if rank == 1:
+                feed = window
+            elif rank == 2:
+                feed = window[np.newaxis, :]
+            elif rank == 3 and (shape[1] == 1 or shape[1] is None):
+                feed = window[np.newaxis, np.newaxis, :]
+            else:
+                raise ValueError("Unsupported Smart Turn audio input shape")
+
+            outputs = session.run(
+                None,
+                {input_node.name: np.ascontiguousarray(feed, dtype=np.float32)},
+            )
+            scores = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
+            if not scores.size or not np.all(np.isfinite(scores)):
+                raise ValueError("Smart Turn returned invalid scores")
+            if scores.size == 1:
+                value = float(scores[0])
+                if value < 0.0 or value > 1.0:
+                    value = 1.0 / (1.0 + np.exp(-np.clip(value, -30.0, 30.0)))
+                return value >= 0.5
+            return int(np.argmax(scores)) == 1
+        except Exception as exc:
+            self._session = None
+            self._warn_once("Smart Turn inference failed; using adaptive VAD: %s", exc)
+            return None
+
+
 class AdaptiveEndpointDetector:
 
     def __init__(
         self,
         vad: SileroVAD,
         config: EndpointConfig | None = None,
+        smart_turn: object | Callable[[np.ndarray], bool | None] | None = None,
     ):
         self.vad = vad
         self.config = config or EndpointConfig()
@@ -112,23 +216,32 @@ class AdaptiveEndpointDetector:
         self._noise_floor = 0.001
         self._noise_floor_samples = 0
         self._low_rms_silence_reset = False
+        self._cadence_pause = False
+        self._smart_turn_checked = False
+        self._endpoint_silence_limit_samples: int | None = None
+        model_path = self.config.smart_turn_model_path or (
+            Path(__file__).resolve().parents[3]
+            / "models"
+            / "voice"
+            / "smart_turn_v3.onnx"
+        )
+        if smart_turn is None:
+            self.smart_turn: Callable[[np.ndarray], object] = (
+                _OnnxSmartTurnV3(model_path).is_turn_complete
+            )
+        else:
+            hook = getattr(smart_turn, "is_turn_complete", None)
+            if hook is None:
+                if not callable(smart_turn):
+                    raise TypeError("smart_turn must be callable or implement is_turn_complete")
+                self.smart_turn = smart_turn
+            elif callable(hook):
+                self.smart_turn = hook
+            else:
+                raise TypeError("smart_turn.is_turn_complete must be callable")
 
     def set_tts_active(self, active: bool) -> None:
-        self.config = EndpointConfig(
-            sample_rate=self.config.sample_rate,
-            pre_roll_seconds=self.config.pre_roll_seconds,
-            start_threshold=self.config.start_threshold,
-            continue_threshold=self.config.continue_threshold,
-            start_confirm_ms=self.config.start_confirm_ms,
-            end_silence_ms=self.config.end_silence_ms,
-            long_speech_end_silence_ms=self.config.long_speech_end_silence_ms,
-            adaptive_after_speech_ms=self.config.adaptive_after_speech_ms,
-            min_utterance_ms=self.config.min_utterance_ms,
-            max_utterance_seconds=self.config.max_utterance_seconds,
-            adaptive_endpointing=self.config.adaptive_endpointing,
-            near_field_rms_floor=self.config.near_field_rms_floor,
-            tts_active=bool(active),
-        )
+        self.config = replace(self.config, tts_active=bool(active))
         if active:
             self.reset()
 
@@ -150,39 +263,89 @@ class AdaptiveEndpointDetector:
 
         self._started_at = 0.0
         self._active_started_monotonic = 0.0
+        self._cadence_pause = False
+        self._smart_turn_checked = False
+        self._endpoint_silence_limit_samples = None
 
         self.vad.reset()
 
     def _effective_end_silence_samples(self) -> int:
-
         duration_ms = self.config.end_silence_ms
 
         if (
             self.config.adaptive_endpointing
-            and self._speech_samples >= (
-                self.config.sample_rate
-                * self.config.adaptive_after_speech_ms
-                / 1000
+            and (
+                self._speech_samples
+                >= self.config.sample_rate * self.config.adaptive_after_speech_ms / 1000
+                or self._cadence_pause
             )
         ):
-            duration_ms = self.config.long_speech_end_silence_ms
+            duration_ms = (
+                self.config.adaptive_pause_end_silence_ms
+                if self._cadence_pause
+                else self.config.long_speech_end_silence_ms
+            )
 
-        return int(
-            self.config.sample_rate * duration_ms / 1000
+        return int(self.config.sample_rate * duration_ms / 1000)
+
+    def _maybe_finish(self, combined: np.ndarray, next_sample: int) -> SpeechSegment | None:
+        quick_limit = int(
+            self.config.sample_rate * self.config.end_silence_ms / 1000
         )
+        if self._silence_samples < quick_limit:
+            return None
+
+        if not self._smart_turn_checked:
+            self._smart_turn_checked = True
+            audio = (
+                self._utterance.get_audio()
+                if self._utterance is not None
+                else np.empty(0, dtype=np.float32)
+            )
+            try:
+                decision_value = self.smart_turn(audio)
+                decision = (
+                    None if decision_value is None else bool(decision_value)
+                )
+            except Exception as exc:
+                logger.warning("Smart Turn hook failed; using adaptive VAD: %s", exc)
+                decision = None
+
+            if decision is True:
+                self._endpoint_silence_limit_samples = quick_limit
+            elif decision is False:
+                self._endpoint_silence_limit_samples = int(
+                    self.config.sample_rate
+                    * self.config.adaptive_pause_end_silence_ms
+                    / 1000
+                )
+            else:
+                self._endpoint_silence_limit_samples = (
+                    self._effective_end_silence_samples()
+                )
+
+        silence_limit = (
+            self._endpoint_silence_limit_samples
+            or self._effective_end_silence_samples()
+        )
+        if self._silence_samples < silence_limit:
+            return None
+
+        self._pending_audio = combined[next_sample:].copy()
+        if (
+            self._utterance is not None
+            and self._utterance.duration_seconds * 1000 >= self.config.min_utterance_ms
+        ):
+            return self._finish("silence")
+        self._reset_after_short_noise()
+        return None
 
     def process(self, audio: np.ndarray) -> SpeechSegment | None:
 
-        samples = np.asarray(
-            audio,
-            dtype=np.float32,
-        ).reshape(-1)
+        samples = audio_buffer(audio)
 
         if samples.size == 0:
             return None
-
-        if not np.all(np.isfinite(samples)):
-            raise ValueError("Audio contains NaN or infinite values")
 
         if self._pending_audio.size:
             combined = np.concatenate(
@@ -220,27 +383,15 @@ class AdaptiveEndpointDetector:
                 self._noise_floor_samples += frame.size
                 if not self._active:
                     continue
+                if self._utterance is not None:
+                    self._utterance.append(frame)
                 self._silence_samples += frame.size
-                if (
-                    self._utterance
-                    and self._silence_samples
-                    >= self._effective_end_silence_samples()
-                    and self._utterance.duration_seconds * 1000
-                    >= self.config.min_utterance_ms
-                ):
-                    self._pending_audio = combined[
-                        (index + 1) * frame_size:
-                    ].copy()
-                    return self._finish("silence")
-                if (
-                    self._utterance
-                    and self._silence_samples
-                    >= self._effective_end_silence_samples()
-                    and self._utterance.duration_seconds * 1000
-                    < self.config.min_utterance_ms
-                ):
-                    self._reset_after_short_noise()
-                    continue
+                segment = self._maybe_finish(
+                    combined,
+                    (index + 1) * frame_size,
+                )
+                if segment is not None:
+                    return segment
                 continue
             probabilities = self.vad.process(frame)
 
@@ -294,12 +445,14 @@ class AdaptiveEndpointDetector:
                 self._utterance.append(frame)
 
             if is_speech_continue:
-
+                if self._silence_samples >= self.config.sample_rate * 0.25:
+                    self._cadence_pause = True
                 self._silence_samples = 0
                 self._speech_samples += frame_samples
+                self._smart_turn_checked = False
+                self._endpoint_silence_limit_samples = None
 
             else:
-
                 self._silence_samples += frame_samples
 
             # Maximum recording duration
@@ -311,25 +464,12 @@ class AdaptiveEndpointDetector:
 
                 return self._finish("max_duration")
 
-            # Adaptive endpointing
-            if (
-                self._silence_samples
-                >= self._effective_end_silence_samples()
-            ):
-
-                if (
-                    self._utterance
-                    and self._utterance.duration_seconds * 1000
-                    >= self.config.min_utterance_ms
-                ):
-
-                    self._pending_audio = combined[
-                        (index + 1) * frame_size:
-                    ].copy()
-
-                    return self._finish("silence")
-
-                self._reset_after_short_noise()
+            segment = self._maybe_finish(
+                combined,
+                (index + 1) * frame_size,
+            )
+            if segment is not None:
+                return segment
 
         return None
 
@@ -347,6 +487,9 @@ class AdaptiveEndpointDetector:
 
         self._silence_samples = 0
         self._speech_samples = 0
+        self._cadence_pause = False
+        self._smart_turn_checked = False
+        self._endpoint_silence_limit_samples = None
 
     def _finish(self, reason: str) -> SpeechSegment:
 
@@ -378,6 +521,9 @@ class AdaptiveEndpointDetector:
 
         self.vad.reset()
         self.pre_roll.clear()
+        self._cadence_pause = False
+        self._smart_turn_checked = False
+        self._endpoint_silence_limit_samples = None
 
         return segment
 
@@ -392,6 +538,9 @@ class AdaptiveEndpointDetector:
 
         self._started_at = 0.0
         self._active_started_monotonic = 0.0
+        self._cadence_pause = False
+        self._smart_turn_checked = False
+        self._endpoint_silence_limit_samples = None
 
         self.vad.reset()
         self.pre_roll.clear()
