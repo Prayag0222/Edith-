@@ -171,7 +171,7 @@ export default function EdithOrb({ state }) {
     <canvas
       ref={canvasRef}
       className="orb-canvas"
-      aria-label={`EDITH ${state.toLowerCase()} intelligence core`}
+      aria-label={`VESPER ${state.toLowerCase()} intelligence core`}
     />
   );
 }

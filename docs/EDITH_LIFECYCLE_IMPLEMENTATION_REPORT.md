@@ -44,7 +44,7 @@ of the voice lifecycle.
 
 **Background presence** means that hiding the overlay or putting EDITH to
 sleep does not close the process. One microphone stream and the wake-word
-monitor continue running so a later “Hey EDITH” can reactivate the interface.
+monitor continue running so a later “Hey VESPER” can reactivate the interface.
 The Windows tray gives the otherwise-hidden process a persistent place to
 show its status and provide controls.
 
@@ -457,7 +457,7 @@ While the assistant thread calls `wait_for_wake_word()`:
    shows the overlay and moves it to `LISTENING`.
 
 The wake model files currently referenced by source are
-`models/wakeword/hey_edith.onnx`,
+`models/wakeword/hey_vesper.onnx`,
 `models/wakeword/melspectrogram.onnx`, and
 `models/wakeword/embedding_model.onnx`. The model is not changed by the
 lifecycle implementation.
@@ -501,7 +501,7 @@ sequenceDiagram
     Audio->>Audio: enqueue and dispatch
     Audio->>Assistant: bounded subscription queue
     Assistant->>Wake: process chunk while waiting
-    Wake-->>Assistant: true when "Hey EDITH" passes checks
+    Wake-->>Assistant: true when "Hey VESPER" passes checks
     Assistant->>UI: activate LISTENING
     Assistant->>Endpoint: process subsequent chunks
     Endpoint-->>Assistant: completed SpeechSegment
@@ -653,8 +653,8 @@ callback is invoked; full user-visible behavior should be checked on Windows.
 
 ## 10. Startup greeting
 
-`Settings.STARTUP_GREETING` defaults to “EDITH is online. All systems are
-ready.” The assistant thread calls `play_startup_greeting_once()` before
+`Settings.STARTUP_GREETING` defaults to "Hi Prayag, I am VESPER, your personal AI assistant.".
+The assistant thread calls `play_startup_greeting_once()` before
 entering `run_assistant()`.
 
 The helper checks, in order:
@@ -691,7 +691,7 @@ command.
 
 | Spoken input (exact normalized phrase) | Action |
 |---|---|
-| `Hey EDITH` | Wake-word model detects it; this is not a text lifecycle command. |
+| `Hey VESPER` | Wake-word model detects it; this is not a text lifecycle command. |
 | `sleep` | End conversation, reset for wake mode, hide UI, enter `SLEEPING`. |
 | `stop` | Same as sleep; it does not terminate EDITH. |
 | `go to sleep` | Same as sleep. |
@@ -886,7 +886,7 @@ reconfigure already-created objects. Restart EDITH after changing them.
 |---|---|---|
 | `EDITH_HIBERNATE_AFTER_SECONDS` | `300` | Parsed as a float. Inactivity deadline used by `ApplicationLifecycle` while the mode is `SLEEPING`. Must be finite and greater than zero. |
 | `EDITH_TRAY_ICON_PATH` | `<project root>\app\ui\assets\edith_placeholder.ico` | Path passed to `EdithSystemTray`; startup fails if the file does not exist or cannot be loaded as an image. |
-| `EDITH_STARTUP_GREETING` | `EDITH is online. All systems are ready.` | Text passed once to `TextToSpeech.speak()`. An empty/whitespace value disables it. |
+| `VESPER_STARTUP_GREETING` | `Hi Prayag, I am VESPER, your personal AI assistant.` | Text passed once to `TextToSpeech.speak()`. An empty/whitespace value disables it; legacy `EDITH_STARTUP_GREETING` remains a fallback. |
 | `EDITH_APP_NAME` | `EDITH` | Application label setting. The tray icon name/title in the current tray implementation is explicitly `EDITH`. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Base URL used for availability and chat requests. |
 | `OLLAMA_MODEL` | `edith:latest` | Ollama model tag sent in `/api/chat`. This tag does not establish the underlying model family. |
@@ -906,7 +906,7 @@ Example `.env` entries:
 ```dotenv
 EDITH_HIBERNATE_AFTER_SECONDS=300
 EDITH_TRAY_ICON_PATH=D:\Edith\app\ui\assets\edith_placeholder.ico
-EDITH_STARTUP_GREETING="EDITH is online. All systems are ready."
+VESPER_STARTUP_GREETING="Hi Prayag, I am VESPER, your personal AI assistant."
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=edith:latest
 OLLAMA_KEEP_ALIVE=45s
@@ -1019,7 +1019,7 @@ two voice loops against the same microphone at once.
 Set `EDITH_STARTUP_GREETING` in `.env`, for example:
 
 ```dotenv
-EDITH_STARTUP_GREETING="Good morning. EDITH is ready."
+VESPER_STARTUP_GREETING="Good morning. VESPER is ready."
 ```
 
 Restart EDITH. Use an empty value to disable the greeting. It is passed to the
@@ -1119,7 +1119,7 @@ The following are possible extensions, **not implemented features**:
    `play_startup_greeting_once()` speaks the configured greeting exactly once
    for that process. The assistant then starts wake monitoring.
 6. **Background monitor:** Audio blocks continue through the shared stream.
-   `WakeWordAdapter` searches for “Hey EDITH”; the UI can remain hidden while
+   `WakeWordAdapter` searches for “Hey VESPER”; the UI can remain hidden while
    the tray stays present.
 7. **Wake:** A wake detection returns to the assistant loop, changes
    `ApplicationMode` to `ACTIVE`, shows the UI, and enters `LISTENING`.
@@ -1152,7 +1152,7 @@ The following are possible extensions, **not implemented features**:
 | **Background presence** | Keeping EDITH's process, microphone, wake detector, and tray active while the overlay is hidden. |
 | **Lifecycle mode** | One of the four `ApplicationMode` enum values: ACTIVE, SLEEPING, HIBERNATING, or SHUTTING_DOWN. |
 | **UI state** | Frontend presentation value such as LISTENING or SLEEPING; distinct from application mode. |
-| **Wake word** | The phrase “Hey EDITH” recognized by the ONNX wake detector before ordinary speech capture. |
+| **Wake word** | The phrase “Hey VESPER” recognized by the ONNX wake detector before ordinary speech capture. |
 | **VAD** | Voice activity detection: estimating which audio frames contain speech. |
 | **Endpointing** | Deciding when a spoken utterance has ended, based on VAD, silence, and duration rules. |
 | **STT** | Speech-to-text; here, completed audio is transcribed by Faster-Whisper. |

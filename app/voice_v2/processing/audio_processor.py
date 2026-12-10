@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 
-from app.voice_v2.processing.denoiser import DENOISE_ENABLED, denoise_audio
-
 
 @dataclass(frozen=True, slots=True)
 class AudioMetrics:
@@ -34,10 +32,8 @@ class AudioProcessor:
         return samples
 
     def process(self, audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
-        samples = self.normalize_input(audio)
-        if not DENOISE_ENABLED:
-            return samples
-        return denoise_audio(samples, sample_rate)
+        del sample_rate
+        return self.normalize_input(audio)
 
     def analyze(self, audio: np.ndarray) -> AudioMetrics:
         samples = self.normalize_input(audio)

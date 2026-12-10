@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from app.core.config import settings
 from app.voice_v2.core.audio_buffer import AudioRingBuffer, AudioAccumulator
 from app.voice_v2.core.interfaces import audio_buffer
 from .silero_vad import SileroVAD
@@ -29,14 +30,18 @@ class EndpointConfig:
     start_confirm_ms: int = 64
 
     # Short commands should finish relatively quickly.
-    end_silence_ms: int = 700
+    end_silence_ms: int = settings.AUDIO_VAD_END_SILENCE_MS
 
     # Longer speech should tolerate natural thinking/breathing pauses.
-    long_speech_end_silence_ms: int = 1800
-    adaptive_pause_end_silence_ms: int = 2000
+    long_speech_end_silence_ms: int = (
+        settings.AUDIO_VAD_LONG_SPEECH_END_SILENCE_MS
+    )
+    adaptive_pause_end_silence_ms: int = (
+        settings.AUDIO_VAD_ADAPTIVE_PAUSE_END_SILENCE_MS
+    )
 
     # Switch to long-speech endpointing after this much actual speech.
-    adaptive_after_speech_ms: int = 1200
+    adaptive_after_speech_ms: int = settings.AUDIO_VAD_ADAPTIVE_AFTER_SPEECH_MS
 
     min_utterance_ms: int = 120
 
@@ -44,7 +49,7 @@ class EndpointConfig:
 
     adaptive_endpointing: bool = True
 
-    near_field_rms_floor: float = 0.004
+    near_field_rms_floor: float = settings.AUDIO_VAD_NEAR_FIELD_RMS_FLOOR
     tts_active: bool = False
     smart_turn_model_path: str | None = None
 

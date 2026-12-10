@@ -4,10 +4,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 
 from app.core.config import settings
-from app.core.identity import EDITH_IDENTITY
-from app.core.behavior import EDITH_BEHAVIOR
+from app.core.identity import VESPER_IDENTITY
+from app.core.behavior import VESPER_BEHAVIOR
 from llm.online_client import OnlineLLMClient
 from app.tools.registry import get_tool_schemas, execute_tool
 from app.tools.orchestrator import ToolOrchestrator
@@ -17,13 +18,97 @@ from app.tools.registry import registry, orchestrator
 logger = logging.getLogger(__name__)
 
 
+class PriorityRequestLock:
+    """Serialize inference while admitting foreground requests before background work."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._owner = None
+        self._depth = 0
+        self._foreground_waiters = 0
+        self._background_waiters = 0
+        self._local = threading.local()
+
+    @contextmanager
+    def background(self):
+        previous = getattr(self._local, "is_background", False)
+        self._local.is_background = True
+        try:
+            yield
+        finally:
+            self._local.is_background = previous
+
+    def acquire(self, blocking=True, timeout=-1):
+        owner = threading.get_ident()
+        is_background = getattr(self._local, "is_background", False)
+        deadline = (
+            time.monotonic() + timeout
+            if timeout is not None and timeout >= 0
+            else None
+        )
+
+        with self._condition:
+            if self._owner == owner:
+                self._depth += 1
+                return True
+
+            if is_background:
+                self._background_waiters += 1
+            else:
+                self._foreground_waiters += 1
+
+            try:
+                while (
+                    self._owner is not None
+                    or (is_background and self._foreground_waiters > 0)
+                ):
+                    if not blocking:
+                        return False
+                    remaining = (
+                        None
+                        if deadline is None
+                        else deadline - time.monotonic()
+                    )
+                    if remaining is not None and remaining <= 0:
+                        return False
+                    self._condition.wait(remaining)
+
+                self._owner = owner
+                self._depth = 1
+                return True
+            finally:
+                if is_background:
+                    self._background_waiters -= 1
+                else:
+                    self._foreground_waiters -= 1
+                    self._condition.notify_all()
+
+    def release(self):
+        owner = threading.get_ident()
+        with self._condition:
+            if self._owner != owner:
+                raise RuntimeError("cannot release an un-acquired request lock")
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self._condition.notify_all()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.release()
+
+
 class OllamaClient:
     def __init__(self, edith, model: str | None = None):
         self.edith = edith
         self.model = model or settings.OLLAMA_MODEL
         self.keep_alive = settings.OLLAMA_KEEP_ALIVE
         self.base_url = settings.OLLAMA_BASE_URL
-        self.request_lock = threading.RLock()
+        self.request_lock = PriorityRequestLock()
+        self._request_local = threading.local()
         self.online_client = OnlineLLMClient()
 
     def is_available(self) -> bool:
@@ -39,7 +124,22 @@ class OllamaClient:
         self,
         messages: list[dict],
         memory_context: str = "",
+        task: str = "response",
     ) -> list[dict]:
+
+        if task == "memory_extraction":
+            return [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are VESPER's structured-memory extraction "
+                        "component. Follow the classifier rules in the user "
+                        "message and return only the requested JSON. Do not "
+                        "answer conversationally or call tools."
+                    ),
+                },
+                *[dict(message) for message in messages],
+            ]
 
         identity = self.edith.get_identity()
         self_description = self.edith.get_self_description()
@@ -48,7 +148,7 @@ class OllamaClient:
             memory_section = f"""
 AVAILABLE MEMORY CONTEXT
 
-The following information was retrieved from EDITH's memory.
+The following information was retrieved from VESPER's memory.
 Use it when relevant to the user's question.
 
 {memory_context}
@@ -58,6 +158,9 @@ MEMORY RULES:
 - Memory is supporting context, not the answer itself.
 - Identify what the user is actually asking before retrieving information.
 - Use relevant memories to answer the question directly.
+- Treat KNOWN FACTS AND PREFERENCES as the current structured state. When
+  one conflicts with an older conversation excerpt, prefer the structured
+  record, which reflects the latest saved update.
 - Do not repeat identity information unless the user asks about identity.
 - When asked about previous conversations, summarize relevant historical records.
 - Distinguish known information from missing information.
@@ -72,7 +175,7 @@ Do not claim to have retrieved memories or invent past conversations.
 """
 
         system_message = f"""
-{EDITH_IDENTITY}
+{VESPER_IDENTITY}
 
 CURRENT IDENTITY
 Name: {identity["name"]}
@@ -95,7 +198,7 @@ COMMUNICATION RULES
 - If Prayag speaks Hindi or Hinglish, reply in natural conversational Hindi (Devanagari) while keeping technical words such as Python, VS Code, GPU, and system in English script.
 - NEVER use emojis, emoticons, asterisks, bullet points, or markdown symbols because your responses are spoken aloud by a voice synthesizer.
 
-{EDITH_BEHAVIOR}
+{VESPER_BEHAVIOR}
 """
 
         formatted_messages = [dict(msg) for msg in messages]
@@ -111,12 +214,57 @@ COMMUNICATION RULES
         self,
         messages: list[dict],
         memory_context: str = "",
+        *,
+        task: str = "response",
     ):
-        with self.request_lock:
-            yield from self._generate_stream(
-                messages,
-                memory_context,
-            )
+        previous_task = getattr(self._request_local, "task", "response")
+        previous_state = getattr(self._request_local, "state", None)
+        request_state = {
+            "provider": "none",
+            "backend": "none",
+            "model": "none",
+            "fallback": False,
+            "llm_output_started": False,
+            "online_attempted": False,
+            "response_started_at": None,
+        }
+        self._request_local.task = task
+        self._request_local.state = request_state
+        started = time.perf_counter()
+        request_state["response_started_at"] = started
+        first_token_ms = None
+        try:
+            with self.request_lock:
+                for chunk in self._generate_stream(
+                    messages,
+                    memory_context,
+                ):
+                    if chunk and first_token_ms is None:
+                        first_token_ms = request_state.get("first_token_ms")
+                    yield chunk
+        finally:
+            if task == "response":
+                first_token_label = (
+                    "n/a"
+                    if first_token_ms is None
+                    else f"{first_token_ms:.1f}"
+                )
+                backend = request_state["backend"]
+                provider = (
+                    f"{request_state['provider']}:{backend}"
+                    if backend not in {"none", "ollama"}
+                    else request_state["provider"]
+                )
+                logger.info(
+                    "[PERF] response_total=%.1fms first_token=%sms "
+                    "provider=%s model=%s",
+                    (time.perf_counter() - started) * 1000,
+                    first_token_label,
+                    provider,
+                    request_state["model"],
+                )
+            self._request_local.task = previous_task
+            self._request_local.state = previous_state
 
     def _generate_stream(
         self,
@@ -129,39 +277,15 @@ COMMUNICATION RULES
         Yields text chunks as soon as Ollama produces them.
         """
 
+        task = getattr(self._request_local, "task", "response")
+        request_state = getattr(self._request_local, "state", None)
         url = f"{self.base_url}/api/chat"
 
         chat_messages = self._build_messages(
             messages,
             memory_context,
+            task=task,
         )
-
-        if (
-            settings.HYBRID_ONLINE_ENABLED
-            and self.online_client.is_configured()
-        ):
-            online_received = False
-            try:
-                for chunk in self.online_client.generate_stream(chat_messages):
-                    if chunk:
-                        online_received = True
-                        yield chunk
-            except Exception as exc:
-                if online_received:
-                    logger.warning(
-                        "Online LLM stream failed after output started; "
-                        "using received output only: %s",
-                        exc,
-                    )
-                    return
-                logger.warning(
-                    "Online LLM unavailable before output; falling back to Ollama: %s",
-                    exc,
-                )
-            else:
-                if online_received:
-                    logger.info("Ollama fallback skipped; online LLM completed")
-                    return
 
         latest_user_query = ""
         for message in reversed(chat_messages):
@@ -169,9 +293,25 @@ COMMUNICATION RULES
                 latest_user_query = str(message.get("content", ""))
                 break
 
-        fast_result = orchestrator.fast_route(latest_user_query)
+        is_memory_extraction = task == "memory_extraction"
+        fast_result = (
+            None
+            if is_memory_extraction
+            else orchestrator.fast_route(latest_user_query)
+        )
+        tool_schemas = (
+            []
+            if is_memory_extraction
+            else get_tool_schemas(latest_user_query)
+        )
         if fast_result is not None:
             if fast_result.get("ok"):
+                if request_state is not None:
+                    request_state.update({
+                        "provider": "fast_route",
+                        "backend": "none",
+                        "model": "none",
+                    })
                 command = str(latest_user_query).lower()
                 if "volume" in command or "mute" in command:
                     yield "Done."
@@ -194,6 +334,61 @@ COMMUNICATION RULES
                     yield "Done."
                     return
 
+        executed_tool_results = {}
+        browser_action_executed = False
+
+        def execute_tool_once(name, arguments):
+            nonlocal browser_action_executed
+            key = (
+                name,
+                json.dumps(arguments, sort_keys=True, ensure_ascii=False),
+            )
+            if key not in executed_tool_results:
+                executed_tool_results[key] = execute_tool(name, arguments)
+                if name in {
+                    "google_search", "play_youtube", "search_youtube",
+                    "open_url", "open_website",
+                }:
+                    browser_action_executed = True
+            return executed_tool_results[key]
+
+        if (
+            settings.HYBRID_ONLINE_ENABLED
+            and self.online_client.is_configured()
+        ):
+            if request_state is not None:
+                request_state["online_attempted"] = True
+            online_received = False
+            try:
+                for chunk in self.online_client.generate_stream(
+                    chat_messages,
+                    tools=tool_schemas,
+                    tool_executor=(
+                        None if is_memory_extraction else execute_tool_once
+                    ),
+                    task=task,
+                    request_state=request_state,
+                ):
+                    if chunk:
+                        online_received = True
+                        yield chunk
+            except Exception as exc:
+                if online_received:
+                    logger.warning(
+                        "Online LLM stream failed after output started; "
+                        "using received output only: %s",
+                        exc,
+                    )
+                    return
+                logger.warning(
+                    "Online LLM unavailable before output; falling back to Ollama: %s",
+                    exc,
+                )
+            else:
+                if online_received:
+                    logger.info("Ollama fallback skipped; online LLM completed")
+                    return
+
         data = {
             "model": self.model,
             "messages": chat_messages,
@@ -203,20 +398,34 @@ COMMUNICATION RULES
                 "num_ctx": 2048,
                 "temperature": 0.72,
             },
-            "tools": get_tool_schemas(latest_user_query),
+            "tools": tool_schemas,
         }
 
         received_content = False
-        started = time.perf_counter()
-        first_content_ms = None
-        output_chars = 0
-
         try:
             tool_calls = []
 
             def stream_request(payload):
-                nonlocal received_content, started, first_content_ms, output_chars
+                nonlocal received_content
 
+                fallback = bool(
+                    request_state
+                    and request_state.get("online_attempted")
+                )
+                if request_state is not None:
+                    request_state.update({
+                        "provider": "ollama",
+                        "backend": "ollama",
+                        "model": payload["model"],
+                        "fallback": fallback,
+                    })
+                logger.info(
+                    "[LLM] provider=ollama model=%s task=%s fallback=%s "
+                    "status=selected",
+                    payload["model"],
+                    task,
+                    str(fallback).lower(),
+                )
                 request = urllib.request.Request(
                     url,
                     data=json.dumps(payload).encode("utf-8"),
@@ -259,11 +468,18 @@ COMMUNICATION RULES
                         content = message.get("content", "")
                         if content:
                             received_content = True
-                            output_chars += len(content)
-                            if first_content_ms is None:
-                                first_content_ms = (
-                                    time.perf_counter() - started
-                                ) * 1000
+                            if request_state is not None:
+                                request_state["llm_output_started"] = True
+                                response_started = request_state.get(
+                                    "response_started_at"
+                                )
+                                if (
+                                    response_started is not None
+                                    and request_state.get("first_token_ms") is None
+                                ):
+                                    request_state["first_token_ms"] = (
+                                        time.perf_counter() - response_started
+                                    ) * 1000
                             yield content
                         if result.get("done", False):
                             break
@@ -297,9 +513,9 @@ COMMUNICATION RULES
                                 c.get("function", {}).get("name", "")
                                 for c in tool_calls
                             )
-                        ):
+                        ) or browser_action_executed:
                             continue
-                    result = execute_tool(name, arguments)
+                    result = execute_tool_once(name, arguments)
                     chat_messages.append({
                         "role": "tool",
                         "content": result,
@@ -335,19 +551,6 @@ COMMUNICATION RULES
         except (RuntimeError, json.JSONDecodeError, KeyError, TypeError):
             if not received_content:
                 yield "I encountered an error processing the local AI response."
-        finally:
-            first_content_label = (
-                "n/a"
-                if first_content_ms is None
-                else f"{first_content_ms:.2f}"
-            )
-            logger.info(
-                "Ollama stream timing | first_content_ms=%s elapsed_ms=%.2f "
-                "characters=%d",
-                first_content_label,
-                (time.perf_counter() - started) * 1000,
-                output_chars,
-            )
 
     def generate(
         self,
@@ -363,5 +566,19 @@ COMMUNICATION RULES
             self.generate_stream(
                 messages,
                 memory_context,
+            )
+        ).strip()
+
+    def generate_for_task(
+        self,
+        messages: list[dict],
+        task: str,
+        memory_context: str = "",
+    ) -> str:
+        return "".join(
+            self.generate_stream(
+                messages,
+                memory_context,
+                task=task,
             )
         ).strip()

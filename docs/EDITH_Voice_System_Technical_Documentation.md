@@ -19,7 +19,7 @@ EDITH.
 EDITH's voice system implements this local voice interaction loop:
 
 1.  Continuously capture microphone audio.
-2.  Detect **"Hey EDITH"**.
+2.  Detect **"Hey VESPER"**.
 3.  Capture a complete user utterance.
 4.  Detect speech boundaries with Silero VAD and adaptive endpointing.
 5.  Transcribe the completed audio using Indic-Transcribe-Flex through
@@ -208,7 +208,7 @@ D:\Edith\
     ├── denoiser\
     │   └── gtcrn_simple.onnx
     └── wakeword\
-        └── hey_edith.onnx
+        └── hey_vesper.onnx
 ```
 
   ----------------------------------------------------------------------------
@@ -341,7 +341,7 @@ the condition and returns the raw audio rather than stopping STT.
 Denoising is applied only to completed utterances before STT. Output size,
 finite values, and RMS/peak attenuation are checked; over-attenuated or
 invalid output falls back to raw audio. The
-`hey_edith.onnx` wake-word path continues to receive raw audio; GTCRN is
+`hey_vesper.onnx` wake-word path continues to receive raw audio; GTCRN is
 not run on the wake stream. `denoise_ms` includes lazy model loading on
 the first processed utterance.
 
@@ -355,12 +355,12 @@ resampling in the hot path.
 
 ## 7.1 Model and asset
 
-Wake phrase: **"Hey EDITH"**.
+Wake phrase: **"Hey VESPER"**.
 
 The final ONNX wake model was trained in a separate reusable wake-word
 project and copied into the application model directory as:
 
-`models/wakeword/hey_edith.onnx`
+`models/wakeword/hey_vesper.onnx`
 
 The integration adapts the existing `WakeWordDetector`; it does not
 retrain or replace the model.
@@ -698,11 +698,11 @@ to wake-word mode without sending the command to the LLM. The exact command
 utterance reloads/rewarms the STT model.
 `return_to_wake_word_mode()` clears queued audio and resets the wake and
 endpoint detectors before the next `wait_for_wake_word()` call. EDITH then
-waits for `Hey EDITH`.
+waits for `Hey VESPER`.
 
 ## 11.4 Seven-second idle timeout
 
-The timeout starts when EDITH is ready for the next user utterance,
+The timeout starts when VESPER is ready for the next user utterance,
 after TTS playback and cleanup.
 
 A bug was found because the timeout check originally lived only inside:
@@ -1082,7 +1082,7 @@ observed final-word self-transcription issue.
     the CPU inference check; this is a point observation, not a benchmark
     or a claim that the machine's total VRAM use was zero.
 -   **NOT independently tested in this session:** Full repository pytest
-    suite, real microphone accuracy, and a live "Hey EDITH" utterance.
+    suite, real microphone accuracy, and a live "Hey VESPER" utterance.
     The user subsequently reported that EDITH was working in manual use,
     but did not provide case-by-case results or a test log.
 
@@ -1351,30 +1351,30 @@ python -m app.main
 Expected startup:
 
 ``` text
-EDITH is ready — Local AI: Online
+VESPER is ready — Local AI: Online
 
 Continuous Conversation Mode enabled.
-Say 'Hey EDITH' to start.
+Say 'Hey VESPER' to start.
 Say 'sleep', 'stop', or 'go to sleep' to wait.
 Say 'hibernate' to release the Whisper model.
-Say 'exit' to stop EDITH.
+Say 'exit' to stop VESPER.
 
 [READY] Waiting for wake word...
 ```
 
 Smoke test:
 
-1.  Say "Hey EDITH".
+1.  Say "Hey VESPER".
 2.  Ask a short question.
 3.  Wait for the answer.
 4.  Ask another question without repeating the wake phrase.
 5.  Stay silent for more than seven seconds.
 6.  Confirm return to wake-word mode.
-7.  Say "Hey EDITH" again.
+7.  Say "Hey VESPER" again.
 8.  Say "sleep" during a conversation and confirm wake-word mode resumes.
-9.  Say "Hey EDITH" again.
+9.  Say "Hey VESPER" again.
 10. Say "hibernate" and confirm wake-word monitoring remains available.
-11. Say "Hey EDITH" and confirm the first post-hibernation transcription
+11. Say "Hey VESPER" and confirm the first post-hibernation transcription
     reloads safely; observe whether the model stays warm.
 12. Say "exit" and confirm clean shutdown.
 

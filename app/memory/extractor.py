@@ -12,7 +12,7 @@ class MemoryExtractor:
 
     def extract(self, user_message: str):
         prompt = f"""
-        You are a strict structured-memory classifier for EDITH.
+        You are a strict structured-memory classifier for VESPER.
 
         Your task is NOT to answer the user's message.
 
@@ -85,6 +85,34 @@ class MemoryExtractor:
         preferred language.
 
         Only explicit user statements about themselves count.
+
+        Explicitly stated details of the user's own project are durable
+        project memories. For example, "My project uses Next.js, Express and
+        PostgreSQL" describes the user's project and should be stored;
+        merely discussing those technologies should not be stored.
+
+        A request to remember something is not automatically excluded. If it
+        contains an explicit durable fact or preference, store that fact. For
+        example, "Remember that I prefer concise technical explanations"
+        should store the stated preference. Do not store a request itself or
+        infer facts that the user did not explicitly state.
+
+        CLASSIFICATION EXAMPLES
+
+        User: "I'm building VESPER, a local-first personal AI assistant using Ollama."
+        Output: {{"memories": [{{"type": "project", "key": "vesper_project", "value": "Building VESPER, a local-first personal AI assistant using Ollama."}}]}}
+
+        User: "I prefer offline and open-source software."
+        Output: {{"memories": [{{"type": "preference", "key": "software_preference", "value": "Prefers offline and open-source software."}}]}}
+
+        User: "My project uses Next.js, Express and PostgreSQL."
+        Output: {{"memories": [{{"type": "project", "key": "project_technology_stack", "value": "Uses Next.js, Express and PostgreSQL."}}]}}
+
+        User: "What is the weather today?"
+        Output: {{"memories": []}}
+
+        User: "Remember that I prefer concise technical explanations."
+        Output: {{"memories": [{{"type": "preference", "key": "response_style", "value": "Prefers concise technical explanations."}}]}}
 
         ==================================================
         WHAT SHOULD BE STORED
@@ -210,14 +238,24 @@ class MemoryExtractor:
         """
 
         try:
-            response = self.ollama_client.generate(
-                messages=[
-                    {
-                        "role": "user",
-                        "content": prompt,
-                    }
-                ]
+            messages = [
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ]
+            generate_for_task = getattr(
+                self.ollama_client,
+                "generate_for_task",
+                None,
             )
+            if callable(generate_for_task):
+                response = generate_for_task(
+                    messages=messages,
+                    task="memory_extraction",
+                )
+            else:
+                response = self.ollama_client.generate(messages=messages)
         except Exception:
             logger.exception("[MEMORY] Extraction request failed")
             raise
@@ -229,7 +267,7 @@ class MemoryExtractor:
                 logger.warning(
                     "[MEMORY] Extraction returned an invalid JSON object"
                 )
-                return {"memories": []}
+                raise ValueError("Extraction response must be a JSON object")
 
             memories = result.get("memories")
 
@@ -237,7 +275,9 @@ class MemoryExtractor:
                 logger.warning(
                     "[MEMORY] Extraction response has no memories list"
                 )
-                return {"memories": []}
+                raise ValueError(
+                    "Extraction response must include a memories list"
+                )
 
             valid_memories = []
 
@@ -273,10 +313,8 @@ class MemoryExtractor:
                 "memories": valid_memories,
             }
 
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as error:
             logger.warning(
                 "[MEMORY] Extraction returned malformed JSON"
             )
-            return {
-                "memories": [],
-            }
+            raise ValueError("Extraction response was not valid JSON") from error

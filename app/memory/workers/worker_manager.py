@@ -1,6 +1,7 @@
 import logging
 import queue
 import threading
+import time
 
 from app.memory.workers.persistence_worker import PersistenceWorker
 from app.memory.workers.extraction_worker import ExtractionWorker
@@ -71,7 +72,10 @@ class BackgroundMemoryWorker:
             })
 
         task_kind = (
-            task.get("role", "message")
+            task.get(
+                "role",
+                "extraction" if "message" in task else "message",
+            )
             if isinstance(task, dict)
             else "extraction"
         )
@@ -162,7 +166,10 @@ class BackgroundMemoryWorker:
 
             self._ensure_running()
 
-            self.extraction_queue.put(user_message)
+            self.extraction_queue.put({
+                "message": user_message,
+                "queued_at": time.monotonic(),
+            })
 
     # ================================================
     # WAIT OPERATIONS

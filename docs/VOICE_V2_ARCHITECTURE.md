@@ -18,10 +18,11 @@ and hands the completed segment to the STT engine.
 A separate optional WASAPI loopback stream listens to the computer's speaker
 output. When it works, WebRTC AEC receives that reference and the microphone
 frame. AEC can reduce sound that is present in the reference, including movie
-or EDITH playback. It is not a spatial microphone array and does not by itself
-identify which person in a room is speaking. The speaker gate uses low-cost
-level/SNR heuristics; voice identity checking is only a hook and is bypassed
-unless both an enrollment vector and an embedding extractor are supplied.
+or EDITH playback. If loopback is unavailable, microphone capture continues
+without echo cancellation. The speaker gate uses gentle AGC and an utterance-
+level RMS/SNR check; when an enrollment vector is configured, it also compares
+a local spectral voiceprint. This lightweight signature is a heuristic, not a
+biometric-grade speaker model.
 
 ### Standard contract
 
@@ -34,8 +35,8 @@ length, finite values, and normalized range. Both permit valid silence.
 
 This standard applies to the connected conversation stages when the engine
 sample rate is 16 kHz. `VoiceEngineConfig.sample_rate` is configurable, but
-AEC, loopback, GTCRN, and speaker gate are wired only at 16 kHz. Silero VAD and
-the endpoint detector support 8 kHz or 16 kHz. Other values accepted by
+AEC, loopback, denoising, AGC, and speaker filtering are wired only at 16 kHz.
+Silero VAD and the endpoint detector support 8 kHz or 16 kHz. Other values accepted by
 `STTConfig` do not make the complete `VoiceEngine` pipeline support those rates.
 
 ```text
@@ -61,11 +62,11 @@ AudioInputService                         LoopbackInput / WASAPI
                    optional WebRTC AEC and NS
                             |
                             v
-                  NoiseSuppressor (optional GTCRN)
+                  NoiseSuppressor (WebRTC NS fallback; configurable mode)
                             |
                             v
-                    SpeakerGate (RMS/SNR,
-                     optional voiceprint hook)
+                    SpeakerGate (gentle AGC,
+                     utterance RMS/SNR + voiceprint)
                             |
                             v
                  SileroVAD + AdaptiveEndpointDetector
@@ -85,15 +86,16 @@ PortAudio cannot open the selected microphone at its configured rate.
 
 ## 2. Exact file and folder map
 
-The following are the 26 runtime Python files found in the package. The 12
-files under `tests/` are test/manual-test code and are not runtime pipeline
-stages. The root `requirements.txt` lists only `numpy`, `sounddevice`, and
-`pytest`; several runtime integrations are optional or supplied elsewhere.
+The runtime Python files found in the package include the speaker-enrollment
+helper. Files under `tests/` are test/manual-test code and are not runtime
+pipeline stages. Several audio integrations are optional or supplied by the
+active Python environment.
 
 | File | Role and input/output | Dependencies and fallback behavior |
 |---|---|---|
 | [`app/voice_v2/__init__.py`](../app/voice_v2/__init__.py) | Re-exports `AudioInputService`, `AudioInputConfig`, `AudioChunk`, and `AudioSubscription`. | Imports only `core.audio_input`; it does not export `VoiceEngine` or the new processing stages. |
-| [`app/voice_v2/engine.py`](../app/voice_v2/engine.py) | Public v2 orchestration: starts capture, handles wake/conversation mode, runs audio stages, returns transcription dictionaries. | Imports all active stages and `WakeWordAdapter`; builds stages only for 16 kHz. |
+| [`app/voice_v2/engine.py`](../app/voice_v2/engine.py) | Public v2 orchestration: starts capture, handles wake/conversation mode, runs audio stages, returns transcription dictionaries. | Imports all active stages and `WakeWordAdapter`; builds audio stages only for 16 kHz. |
+| [`app/voice_v2/enroll_speaker.py`](../app/voice_v2/enroll_speaker.py) | Creates a local `.npy` speaker voiceprint from one or more WAV recordings. | Uses SoundFile and `soxr`; resamples input to 16 kHz before extracting features. |
 | [`app/voice_v2/core/__init__.py`](../app/voice_v2/core/__init__.py) | Re-exports the microphone service/config/chunk/subscription API. | Does not re-export loopback or buffer helpers. |
 | [`app/voice_v2/core/audio_input.py`](../app/voice_v2/core/audio_input.py) | Captures mono float32 microphone chunks, timestamps them, fans them out through bounded queues. | Requires `sounddevice`; opening/checking an unsupported device raises. Full queues drop old blocks rather than buffering increasing latency. |
 | [`app/voice_v2/core/audio_buffer.py`](../app/voice_v2/core/audio_buffer.py) | Rolling pre-roll buffer, bounded utterance accumulator, and generic fixed-duration frame iterator. | Requires NumPy; rejects non-finite samples. |
@@ -102,10 +104,10 @@ stages. The root `requirements.txt` lists only `numpy`, `sounddevice`, and
 | [`app/voice_v2/core/loopback_input.py`](../app/voice_v2/core/loopback_input.py) | Captures Windows default WASAPI speaker reference and publishes 10 ms, mono, 16 kHz float32 frames. | Imports `pyaudiowpatch` lazily in a worker. Missing package/device logs once; microphone stream is independent. Uses `soxr` LQ if importable, otherwise linear interpolation. |
 | [`app/voice_v2/processing/__init__.py`](../app/voice_v2/processing/__init__.py) | Re-exports `AudioProcessor` and `AudioMetrics`. | Does not re-export AEC, denoiser, or speaker gate. |
 | [`app/voice_v2/processing/aec_processor.py`](../app/voice_v2/processing/aec_processor.py) | Wraps WebRTC AEC/NS at 16 kHz mono in 160-sample frames. | `aec_audio_processing` is imported lazily. Init/runtime failure disables AEC and returns raw mic audio; TTS-active mode returns silence. |
-| [`app/voice_v2/processing/audio_processor.py`](../app/voice_v2/processing/audio_processor.py) | Lightweight input normalization, optional environment-controlled denoising, and RMS/peak/clipping metrics. | Uses the shared denoiser only when the import-time environment flag is true. |
-| [`app/voice_v2/processing/denoiser.py`](../app/voice_v2/processing/denoiser.py) | Optional GTCRN wrapper and `NoiseSuppressor` stage. | `sherpa_onnx` and model are lazy/optional; load or inference failure returns the validated input. Warning is once per denoiser/suppressor instance. |
+| [`app/voice_v2/processing/audio_processor.py`](../app/voice_v2/processing/audio_processor.py) | Lightweight input normalization and RMS/peak/clipping metrics. | The active audio pipeline denoises before endpointing; STT-side processing only validates and normalizes. |
+| [`app/voice_v2/processing/denoiser.py`](../app/voice_v2/processing/denoiser.py) | Configurable low-latency noise-suppression stage. | WebRTC NS is the CPU fallback for non-`off` modes; AEC-integrated NS avoids duplicate suppression when AEC is active. Failures use validated mic audio. |
 | [`app/voice_v2/processing/resampler.py`](../app/voice_v2/processing/resampler.py) | Offline and streaming mono resampling through `python-soxr`. | `soxr` is optional at import, but constructing/using a resampler without it raises an explicit `ImportError`. This class is not wired into `VoiceEngine`. |
-| [`app/voice_v2/processing/speaker_gate.py`](../app/voice_v2/processing/speaker_gate.py) | Low-cost energy/SNR gate, gain control, TTS mute, and optional local speaker-verification hook. | Voiceprint file is optional; missing/invalid vector or missing extractor bypasses verification. Extractor failures fail open and disable verification. |
+| [`app/voice_v2/processing/speaker_gate.py`](../app/voice_v2/processing/speaker_gate.py) | Gentle AGC, utterance-level RMS/SNR filtering, TTS mute, and optional local spectral voiceprint matching. | Missing voiceprint bypasses identity matching; low-energy/silent audio is rejected when filtering is enabled. |
 | [`app/voice_v2/detection/__init__.py`](../app/voice_v2/detection/__init__.py) | Re-exports Silero VAD, endpoint detector, config, and segment types. | No separate runtime logic. |
 | [`app/voice_v2/detection/silero_vad.py`](../app/voice_v2/detection/silero_vad.py) | Buffers arbitrary mono samples into Silero model frames and returns probabilities. | Requires `silero-vad`, `onnxruntime` (when ONNX is selected), and Torch during inference. Missing Silero import raises an install-guidance `ImportError`; inference errors raise `RuntimeError`. |
 | [`app/voice_v2/detection/endpoint_detector.py`](../app/voice_v2/detection/endpoint_detector.py) | Uses Silero probabilities, pre-roll, energy floor, adaptive silence, and optional lazy Smart Turn ONNX to form `SpeechSegment`. | Missing/unsupported Smart Turn falls back to adaptive VAD. |
@@ -156,25 +158,24 @@ the newest requested samples and left-pads with zeros if playback data is not
 available. The loopback's `is_available` property becomes true only after the
 stream starts and the worker is alive.
 
-On a 16 kHz engine start, `VoiceEngine` starts the loopback regardless of
-`enable_aec`, then supplies its `get_reference` method to `EchoCanceller` if
-`LoopbackInput.start()` returned true. Since `start()` returns true before
-device-open success is known, `EchoCanceller.is_active` checks the bound
-loopback owner's live `is_available` property before processing reference
-audio. A missing `pyaudiowpatch` package or unavailable device logs once in the
-worker; the microphone remains independent.
+On a 16 kHz engine start, `VoiceEngine` starts loopback only when both
+`AUDIO_AEC_ENABLED` and `AUDIO_AEC_LOOPBACK_ENABLED` are true. It supplies
+`get_reference` to `EchoCanceller`; the canceller checks the bound loopback
+owner's live `is_available` property before using reference audio. A missing
+`pyaudiowpatch` package or unavailable device logs once in the worker; the
+microphone remains independent and uses the noise-suppression fallback.
 
 ### 3.2 Echo cancellation and WebRTC noise suppression
 
 `EchoCanceller` requires a 16 kHz sample rate and 10 ms frame size (160
-samples). With `enabled=True`, it imports `aec_audio_processing.AudioProcessor`
+samples). With AEC enabled, it imports `aec_audio_processing.AudioProcessor`
 and configures:
 
-- AEC on.
-- WebRTC noise suppression on by default (`enable_noise_suppression=True`).
+- AEC according to `AUDIO_AEC_ENABLED`.
+- WebRTC noise suppression when `AUDIO_DENOISER_MODE` is not `off`.
 - AGC and VAD off.
 - Forward and reverse formats: 16 kHz, one channel.
-- Stream delay: 50 ms.
+- Stream delay: `AUDIO_AEC_STREAM_DELAY_MS` (default 50 ms).
 
 Each incoming chunk is split into 160-sample frames. A final short frame is
 zero-padded for the WebRTC call and only the original number of output samples
@@ -182,80 +183,86 @@ is copied back. Reference and mic float samples are clipped to `[-1, 1]`,
 converted to int16 PCM, passed to `process_reverse_stream()` and
 `process_stream()`, and converted back to float32. If the optional package,
 processor, reference, frame size, or output validation fails, the processor is
-disabled and the entire current input chunk is returned unchanged. Warning
-messages are limited to one per instance.
+disabled and the current input chunk is returned unchanged. If loopback is
+unavailable, AEC returns microphone audio unchanged instead of feeding a
+fabricated echo reference; the independent WebRTC NS stage remains available.
+Warning messages are limited to one per instance.
 
 `is_active` is false when there is no processor, no reference provider, or a
 bound loopback owner is unavailable. `has_noise_suppression` queries the
-processor's `ns_enabled()` only when AEC is active. If `set_tts_active(True)`
-is called, `process()` returns zero samples; it does not run echo subtraction.
+processor's `ns_enabled()`; the engine only treats it as active when AEC is
+also active. If `set_tts_active(True)` is called, `process()` returns zero
+samples; it does not run echo subtraction.
 
 This design can cancel correlated sound in the speaker reference, but the
 implementation has no independent acoustic-distance measurement or
 multi-microphone beamforming.
 
-### 3.3 Optional GTCRN denoising
+### 3.3 Configurable noise suppression and AGC
 
-The module reads `EDITH_GTCRN_DENOISE` once at import. Values `1`, `true`,
-`yes`, and `on` (case-insensitive, surrounding whitespace ignored) enable it.
-The default is off. The model path is
-`models/denoiser/gtcrn_simple.onnx`, relative to the repository root.
+`AUDIO_DENOISER_MODE` accepts `deepfilternet`, `rnnoise`, or `off`, defaulting
+to `deepfilternet`. Native streaming adapters for DeepFilterNet and RNNoise
+are not integrated; either non-`off` selection currently uses lightweight
+WebRTC NS. When the WebRTC dependency is unavailable or fails, validated
+microphone audio passes through unchanged. No GTCRN model is loaded.
 
-`_GTCRNDenoiser` lazy-loads `sherpa_onnx.OfflineSpeechDenoiser` with GTCRN,
-`provider="cpu"`, two threads, and `debug=False`. It pads input to a multiple
-of 160 samples, calls the model at 16 kHz, flattens a single-row output, crops
-back to the original length, checks finite/range/shape/sample-rate, and checks
-output RMS against input. For input RMS above `0.002`, an output level below
-8% or above 3x the input level is considered implausible and is bypassed.
-Missing model/library, invalid output, or inference failure returns the
-original samples; warnings are once per denoiser instance.
+WebRTC NS operates in 160-sample frames. When AEC and its loopback reference
+are active, noise suppression runs in the AEC processor and the separate
+`NoiseSuppressor` bypasses duplicate processing. If AEC is disabled or
+loopback is unavailable, the standalone NS processor handles denoising before
+VAD. `AUDIO_DENOISER_MODE=off` bypasses both NS paths.
 
-`NoiseSuppressor(enabled=None, aec_noise_suppression_active=...)` uses the
-environment flag by default. When `enabled` is `None` and the supplied AEC-NS
-callback reports active WebRTC noise suppression, its `is_active` is false.
-Passing `enabled=True` explicitly overrides that WebRTC-NS bypass. An explicit
-`False` disables the stage.
+`SpeakerGate.process()` applies configurable, smooth AGC without zeroing
+low-level frames. Defaults are target RMS `0.04`, maximum gain `3.0`, and peak
+ceiling `0.95`. The active `SpeechToTextEngine` audio processor now validates
+the completed segment without denoising it a second time.
 
-There is a second, separate denoiser call inside `SpeechToTextEngine`:
-`AudioProcessor.process()` consults the import-time `DENOISE_ENABLED` flag,
-without checking whether WebRTC NS is active. Therefore, enabling the
-environment variable can still run GTCRN immediately before STT even when
-`NoiseSuppressor` bypassed GTCRN in the main stage chain. An explicit
-`VoiceEngineConfig.enable_gtcrn=True` enables the main stage regardless of
-WebRTC NS, but does not by itself change the denoiser module's environment
-flag.
-
-### 3.4 Near-field gate and optional voiceprint
+### 3.4 Utterance-level speaker filter and voiceprint enrollment
 
 `SpeakerGate` accepts only 16 kHz audio. Its defaults are:
 
 - `minimum_rms=0.001`
 - `minimum_snr_db=4.0`
-- Initial noise RMS `0.001`
+- Initial noise RMS `0.0005`
 - `similarity_threshold=0.82`
 
-For each chunk, it validates normalized float audio, returns silence if TTS is
-active, estimates RMS, and updates its noise estimate when the measured level
-is low. The acceptance floor is the greater of `minimum_rms` and the estimated
-noise floor multiplied by `10 ** (minimum_snr_db / 20)`. Chunks below the
-floor become silence.
+AGC runs on each incoming block but preserves quiet samples rather than gating
+them out. `accepts_utterance()` runs once on the completed segment immediately
+before STT. It rejects silent/low-SNR audio, then optionally compares a compact
+local spectral embedding to the enrolled voiceprint using cosine similarity.
+Without an enrollment file, identity matching is bypassed while the RMS/SNR
+gate remains active. Extractor errors reject that utterance and log once.
 
-Accepted audio gets smoothed gain: target gain is at least 1, targets RMS
-`0.06` where possible, and is capped at 4x and at a peak of `0.95`. Gain-up
-smoothing uses `0.65`; gain-down smoothing uses `0.2`. This is level support,
-not a learned classifier for distant speakers.
+Enroll several clean recordings of the intended speaker locally:
 
-An optional enrollment file may be `.npy` or JSON. Its vector is flattened,
-checked for finite non-zero magnitude, and L2-normalized. Verification is
-active only when both the vector and an `embedding_extractor` callable are
-present. Similarity is cosine similarity against the normalized enrollment
-vector. If extraction fails or returns invalid data, verification is disabled
-and the utterance is allowed through (fail-open).
+```powershell
+python -m app.voice_v2.enroll_speaker voice1.wav voice2.wav --output models\voice\edith_voiceprint.npy
+```
 
-`VoiceEngine` passes an enrollment path and threshold to `SpeakerGate`, but
-does not pass an embedding extractor. Consequently, its current configuration
-does not activate voice verification even if an enrollment file exists.
-`accepts_utterance()` is called on the completed segment before STT.
+Set `AUDIO_SPEAKER_VOICEPRINT_PATH` to the resulting `.npy` file. Enrollment
+audio is not uploaded. The NumPy spectral signature is a lightweight filter,
+not a validated biometric recognizer; real multi-speaker performance must be
+measured with representative room recordings.
+
+The audio settings are read from environment variables or `.env`:
+
+| Setting | Default | Effect |
+|---|---:|---|
+| `AUDIO_DENOISER_MODE` | `deepfilternet` | `deepfilternet` and `rnnoise` currently use WebRTC NS; `off` bypasses NS. |
+| `AUDIO_AEC_ENABLED` | `true` | Enables the WebRTC AEC processor. |
+| `AUDIO_AEC_LOOPBACK_ENABLED` | `true` | Captures default WASAPI speaker output when AEC is enabled. |
+| `AUDIO_AEC_STREAM_DELAY_MS` | `50` | WebRTC reverse-stream delay estimate. |
+| `AUDIO_AGC_ENABLED` | `true` | Enables gentle gain normalization. |
+| `AUDIO_AGC_TARGET_RMS` / `AUDIO_AGC_MAX_GAIN` | `0.04` / `3.0` | AGC target and gain ceiling. |
+| `AUDIO_SPEAKER_FILTER_ENABLED` | `true` | Enables utterance RMS/SNR and optional voiceprint checks. |
+| `AUDIO_SPEAKER_VOICEPRINT_PATH` | empty | Optional local `.npy` or JSON embedding path. |
+| `AUDIO_SPEAKER_MINIMUM_RMS` / `AUDIO_SPEAKER_MINIMUM_SNR_DB` | `0.001` / `4.0` | Utterance-level energy/SNR thresholds. |
+| `AUDIO_SPEAKER_SIMILARITY_THRESHOLD` | `0.82` | Cosine threshold for the optional voiceprint. |
+| `AUDIO_VAD_END_SILENCE_MS` | `700` | Quick endpoint for short commands. |
+| `AUDIO_VAD_LONG_SPEECH_END_SILENCE_MS` | `1800` | Pause tolerance after longer speech. |
+| `AUDIO_VAD_ADAPTIVE_PAUSE_END_SILENCE_MS` | `2000` | Cadence-pause/unfinished-turn extension. |
+| `AUDIO_VAD_ADAPTIVE_AFTER_SPEECH_MS` | `1200` | Speech length that selects the long-speech silence limit. |
+| `AUDIO_VAD_NEAR_FIELD_RMS_FLOOR` | `0.001` | Energy floor before Silero VAD. |
 
 ### 3.5 Silero VAD and pause-friendly turn detection
 
@@ -280,7 +287,7 @@ inference. The Silero package itself is imported when the VAD is constructed.
 | `min_utterance_ms` | 120 | Shorter captures are reset instead of returned. |
 | `max_utterance_seconds` | 600.0 | Maximum accumulated utterance duration. |
 | `adaptive_endpointing` | true | Enables 1.8 s / 2.0 s adaptive intervals. |
-| `near_field_rms_floor` | 0.004 | Frames below this RMS bypass Silero and count as silence during an active utterance. |
+| `near_field_rms_floor` | 0.001 | Frames below this RMS bypass Silero and count as silence during an active utterance. |
 | `tts_active` | false | If true, frames are not processed as speech. |
 | `smart_turn_model_path` | `None` | Optional path override; default path is resolved lazily from the repository root. |
 
@@ -415,12 +422,12 @@ sample-rate mismatch is not automatically resampled in the mic capture path.
 
 | Class / method | Defaults and behavior |
 |---|---|
-| `EchoCanceller(reference_provider=None, *, enabled=True, sample_rate=16000, frame_duration_ms=10, enable_noise_suppression=True)` | Rejects any rate/frame size except 16 kHz/10 ms. Optional provider accepts `(sample_count, timeout)` and returns float samples. |
-| `EchoCanceller.is_active` / `.has_noise_suppression` | Reflect live processor/provider/loopback availability and WebRTC `ns_enabled()`. |
+| `EchoCanceller(reference_provider=None, *, enabled=True, sample_rate=16000, frame_duration_ms=10, enable_noise_suppression=True, stream_delay_ms=50, echo_cancellation_enabled=True)` | Rejects any rate/frame size except 16 kHz/10 ms. Optional provider accepts `(sample_count, timeout)` and returns float samples. |
+| `EchoCanceller.is_active` / `.has_noise_suppression` | `is_active` reflects live AEC reference availability; `has_noise_suppression` reports the processor's WebRTC NS state. |
 | `EchoCanceller.set_tts_active(active)` | Enables zero-output mute while TTS is active. |
-| `NoiseSuppressor(*, enabled=None, aec_noise_suppression_active=False)` | Uses `EDITH_GTCRN_DENOISE` when `enabled=None`; bypasses GTCRN by default while AEC NS is active. |
-| `SpeakerGate(*, sample_rate=16000, minimum_rms=0.001, minimum_snr_db=4.0, enrollment_path=None, similarity_threshold=0.82, embedding_extractor=None)` | Enforces 16 kHz, non-negative RMS/SNR, similarity in [-1, 1]. Applies silence gating, level smoothing and optional verification. |
-| `AudioProcessor(silence_rms_threshold=0.002, clipping_threshold=0.999)` | `normalize_input()` flattens finite audio; `analyze()` returns `AudioMetrics(rms, peak, clipping_ratio, is_silent)`. `process()` calls GTCRN only when import-time env flag is on. |
+| `NoiseSuppressor(*, mode=None, enabled=None, aec_noise_suppression_active=False)` | Uses WebRTC NS for active `deepfilternet`/`rnnoise` selections, bypasses duplicate NS while active AEC NS is present, and passes audio through for `off`. |
+| `SpeakerGate(*, sample_rate=16000, minimum_rms=0.001, minimum_snr_db=4.0, enrollment_path=None, similarity_threshold=0.82, embedding_extractor=None, enabled=True, agc_enabled=True, agc_target_rms=0.04, agc_max_gain=3.0)` | AGC preserves low-level frames; `accepts_utterance()` performs the RMS/SNR and optional cosine voiceprint checks once per utterance. |
+| `AudioProcessor(silence_rms_threshold=0.002, clipping_threshold=0.999)` | `normalize_input()` flattens finite audio; `analyze()` returns `AudioMetrics(rms, peak, clipping_ratio, is_silent)`. `process()` validates only; denoising happens before VAD. |
 | `AudioResampler(quality="HQ")` | Requires `soxr`. `resample(audio,input_rate,output_rate)` returns flat float32; `create_stream(input_rate,output_rate)` returns `soxr.ResampleStream` or `None` for equal rates. |
 
 The common validator does not perform resampling, RMS-based clipping, or
@@ -506,9 +513,15 @@ manager; it should not be confused with the active CPU-only Indic path.
 | `speech_start_timeout_seconds` | 7.0 |
 | `max_utterance_seconds` | 600.0 |
 | `enable_aec` | true |
-| `enable_gtcrn` | `None` |
-| `speaker_enrollment_path` | `None` |
+| `enable_loopback` | true |
+| `denoiser_mode` | `"deepfilternet"` |
+| `enable_agc` | true |
+| `enable_speaker_filter` | true |
+| `enable_gtcrn` | `None` (legacy mode override) |
+| `speaker_enrollment_path` | `AUDIO_SPEAKER_VOICEPRINT_PATH` or `None` |
 | `speaker_similarity_threshold` | 0.82 |
+| `speaker_minimum_rms` / `speaker_minimum_snr_db` | 0.001 / 4.0 |
+| `agc_target_rms` / `agc_max_gain` | 0.04 / 3.0 |
 | `smart_turn_model_path` | `None` |
 
 | Signature | Behavior |
@@ -538,10 +551,10 @@ Voice turn | aec_ms=... denoise_ms=... wait_ms=... stt_ms=... active_stages=...
 | Metric | What the timer actually includes | How to interpret it |
 |---|---|---|
 | `aec_ms` | Wall time spent in `EchoCanceller.process()` across microphone chunks in that listen attempt. It is measured even when the AEC stage is bypassing raw audio. | Compare with the loopback/AEC active-stage names. No code threshold logs an AEC performance warning. |
-| `denoise_ms` | Wall time spent in `NoiseSuppressor.process()` across chunks. It measures the wrapper even when GTCRN is bypassed. It does not include `SpeechToTextEngine`'s separate `AudioProcessor` call. | If GTCRN is active, model processing can appear here; the extra STT-side denoise is not represented in this metric. |
+| `denoise_ms` | Wall time spent in `NoiseSuppressor.process()` across chunks. It includes WebRTC NS when the fallback stage is active. | There is no separate STT-side denoising call. |
 | `wait_ms` | Elapsed monotonic time from listen start until a segment is delivered. It includes waiting for speech and the utterance/endpoint interval, not just queue wait. | Includes the 700 ms or adaptive endpoint silence. It is not pure CPU processing. |
 | `stt_ms` | Time from before speaker verification until after optional `stt.transcribe()`. | Includes voiceprint extraction when active. If speaker verification rejects, the timer still measures that check but no STT inference runs. |
-| `active_stages` | State snapshot after the segment: `aec`, `webrtc_ns`, `gtcrn`, `speaker_gate`, optional `speaker_verify`, then `turn_detector`, `stt`. | `aec`/`webrtc_ns`/`gtcrn` require their active properties; `speaker_gate` is listed when the object exists. |
+| `active_stages` | State snapshot after the segment: `aec`, `webrtc_ns`, `speaker_gate`, optional `speaker_verify`, then `turn_detector`, `stt`. | AEC/NS entries require active processing; `speaker_gate` is listed when the object exists. |
 
 The same line is not emitted for idle timeout, an empty segment, or a path that
 does not reach segment transcription. The code defines no healthy numeric ranges
@@ -557,7 +570,7 @@ Other useful output:
 - `[STT] Transcribing ...s utterance (...)...` marks completed segment handoff.
 - `[STT] ... | ...s` prints result device and model processing seconds.
 - `[SLEEP] No speech detected ...` marks the 7-second pre-speech idle timeout.
-- Loopback/AEC/GTCRN/speaker-verification fallback warnings are limited to one
+- Loopback/AEC/denoiser/speaker-verification fallback warnings are limited to one
   per relevant stage instance; mic overflow warnings may recur when capture
   status reports a problem.
 
@@ -567,13 +580,13 @@ Other useful output:
 |---|---|---|
 | EDITH cuts off while the speaker pauses | `detection/endpoint_detector.py`: `end_silence_ms`, `long_speech_end_silence_ms`, `adaptive_pause_end_silence_ms`, `adaptive_after_speech_ms`, `adaptive_endpointing` | Increase the relevant 700/1800/2000 ms value or lower the 1200 ms speech threshold only after checking endpoint behavior. A pause of at least 250 ms followed by continuing speech selects the adaptive-pause interval. Smart Turn `False` also selects 2000 ms. |
 | Turn ends too slowly after a short command | `EndpointConfig.end_silence_ms`; Smart Turn hook/model | Lowering the 700 ms quick limit affects the short-command path. A Smart Turn `False` decision deliberately extends to 2000 ms; missing/unsupported model uses adaptive fallback. Remember VAD frames are 32 ms at 16 kHz. |
-| Movie/TV sound leaks into transcript | `core/loopback_input.py`, `processing/aec_processor.py`, `VoiceEngineConfig.enable_aec` | Check `loopback.is_available`, the one-time “loopback stopped” warning, and `active_stages` for `aec`/`webrtc_ns`. `enable_aec=False` disables processor initialization but current engine still starts loopback at 16 kHz. The fallback is raw mic; no separate movie classifier exists. |
+| Movie/TV sound leaks into transcript | `core/loopback_input.py`, `processing/aec_processor.py`, `VoiceEngineConfig.enable_aec`, `enable_loopback` | Check `loopback.is_available`, the one-time “loopback stopped” warning, and `active_stages` for `aec`/`webrtc_ns`. Either AEC or loopback can be disabled. Unavailable loopback falls back to microphone-only capture; no separate movie classifier exists. |
 | EDITH hears its own TTS | `VoiceEngine.prepare_for_next_turn()` | Ensure the caller invokes this after playback. It mutes stages, drains the subscription twice, and waits a fixed 0.5-second tail. It does not monitor a TTS playback signal directly. |
-| Normal/quiet speech is gated | `processing/speaker_gate.py`: `minimum_rms`, `minimum_snr_db`; `EndpointConfig.near_field_rms_floor` | The gate's defaults are 0.001 RMS/4 dB SNR, with gain up to 4x and peak 0.95. The endpoint has a further 0.004 RMS floor before Silero. Review the signal level after the gate and the noise floor before lowering thresholds. |
-| Multiple speakers are not separated | `processing/speaker_gate.py` | The built-in stage is RMS/SNR plus an optional embedding hook, not spatial source separation. Voice verification is inactive in the default engine wiring because no extractor is passed. |
-| Speech sounds muffled or consonants are lost | `processing/denoiser.py`, `VoiceEngineConfig.enable_gtcrn`, `EDITH_GTCRN_DENOISE` | GTCRN is off by default. When WebRTC NS is active, the default `NoiseSuppressor` bypasses GTCRN. Environment enablement also affects `AudioProcessor` inside STT; inspect both stages before changing flags. |
-| “Invalid audio” / GTCRN warning | `core/interfaces.py`, `processing/denoiser.py` | Input must be non-empty 1-D finite float32 within [-1,1]. GTCRN pads to 160-sample multiples and validates output size/rate/finite/range and RMS ratio; any failure returns original audio. Check the first warning rather than expecting per-frame logs. |
-| High CPU time | `engine.py` telemetry; GTCRN, Smart Turn, STT configuration | AEC and optional GTCRN run on CPU; GTCRN config uses 2 threads, Smart Turn uses one ONNX intra/inter-op thread, and Indic STT uses `cpu_threads` (default 6). Smart Turn loads only at endpoint time. STT inference is reported separately in `stt_ms`. |
+| Normal/quiet speech is gated | `processing/speaker_gate.py`: `minimum_rms`, `minimum_snr_db`; `EndpointConfig.near_field_rms_floor` | Low-level frames are retained and AGC is capped at 3x/0.95 peak. The utterance-level gate defaults to 0.001 RMS/4 dB SNR; the endpoint floor is 0.001. |
+| Multiple speakers are not filtered | `processing/speaker_gate.py`, `AUDIO_SPEAKER_VOICEPRINT_PATH` | Enroll several clean WAVs and configure the resulting vector path. The spectral signature is a lightweight heuristic, not spatial source separation or a biometric-grade model. |
+| Speech sounds muffled or consonants are lost | `processing/denoiser.py`, `AUDIO_DENOISER_MODE` | Set mode to `off` to bypass suppression; active non-off modes use WebRTC NS. AGC no longer zeros quiet blocks. |
+| Invalid audio / denoiser warning | `core/interfaces.py`, `processing/denoiser.py` | Input must be non-empty 1-D finite float32 within [-1,1]. WebRTC NS output frame shape, finite values, and normalized range are checked; on failure the stage returns the original audio. |
+| High CPU time | `engine.py` telemetry; WebRTC NS, Smart Turn, STT configuration | AEC and WebRTC NS run on CPU, Smart Turn uses one ONNX intra/inter-op thread, and Indic STT uses `cpu_threads` (default 6). Smart Turn loads only at endpoint time. STT inference is reported separately in `stt_ms`. |
 | Silent/dropped mic frames | `core/audio_input.py`: `AudioInputConfig`, `get_stats()` | Check `callback_overflows`, `dropped_input_blocks`, `subscriber_dropped_blocks`, input queue depth, device selection, and requested sample rate. A full bounded queue intentionally drops oldest audio. `sounddevice.check_input_settings()` failures raise on startup. |
 | Loopback appears inactive | `core/loopback_input.py` | `start()` only means the worker thread began. Check the asynchronous warning and `is_available`; missing PyAudioWPatch/device returns the reference fallback without blocking mic capture. |
 | Smart Turn errors or startup delay | `detection/endpoint_detector.py`: `smart_turn_model_path` | Model load is lazy and CPU-only, so startup is not delayed. Missing file returns `None` (adaptive fallback); unsupported input/output layout or inference failure logs once and falls back. |
@@ -593,12 +606,12 @@ not open the microphone.
 # Query microphone input devices without opening a stream
 .\.venv\Scripts\python.exe -c "from app.voice_v2.core.audio_device import list_input_devices; print(list_input_devices())"
 
-# Run existing focused package tests
-.\.venv\Scripts\python.exe -m pytest app\voice_v2\tests\test_audio_buffer.py app\voice_v2\tests\test_audio_config.py app\voice_v2\tests\test_audio_processor.py app\voice_v2\tests\test_endpoint_config.py app\voice_v2\tests\test_resampler.py app\voice_v2\tests\test_stt_config.py app\voice_v2\tests\test_stt_engine.py app\voice_v2\tests\test_transcription_result.py -q
+# Run audio pipeline tests
+.\.venv\Scripts\python.exe -m pytest app\voice_v2\tests\test_audio_buffer.py app\voice_v2\tests\test_audio_config.py app\voice_v2\tests\test_audio_processor.py app\voice_v2\tests\test_endpoint_config.py app\voice_v2\tests\test_voice_pipeline_enhancements.py -q
 ```
 
 The following optional synthetic pipeline benchmark exercises AEC (or its
-automatic raw-audio fallback), disabled GTCRN, speaker gating, and endpoint
+automatic raw-audio fallback), denoiser bypass, speaker gating, and endpoint
 processing without opening a microphone. Its fake VAD makes the endpoint
 deterministic; it does not measure recognition accuracy or assert echo
 attenuation. A 100 ms assertion is included as a local performance acceptance

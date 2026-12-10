@@ -12,7 +12,7 @@ class STTConfig:
     task: str = "transcribe"
     beam_size: int = 2
     temperature: float = 0.0
-    initial_prompt: str = "EDITH, Prayag, Python, Ollama, VS Code."
+    initial_prompt: str = "VESPER, Prayag, Python, Ollama, VS Code."
     no_speech_threshold: float = 0.6
     vad_filter: bool = False
     condition_on_previous_text: bool = False

@@ -86,9 +86,10 @@ EDITH answers from the evidence, or says no matching note was found
 - **Sentence Transformers** loads the local `all-MiniLM-L6-v2` embedding model.
 - **NumPy** validates vectors and computes cosine similarities using a
   normalized matrix multiplication.
-- **Ollama** is used by the extraction worker to ask the configured local
-  language model to identify durable facts. The memory package itself does
-  not run the response-generation model.
+- The extraction worker uses the shared `OllamaClient` request path to ask the
+  configured provider to identify durable facts. Hybrid routing may use the
+  configured online provider before falling back to the local Ollama model.
+  The memory package itself does not run the response-generation model.
 - **Python logging** records useful retrieval, persistence, extraction, and
   failure events. The memory package contains no routine `print()` debugging.
 
@@ -175,7 +176,7 @@ in the limitations section.
 
 ### Response identity and behavior
 
-- `app/core/identity.py` describes EDITH's identity and relationship to Prayag.
+- `app/core/identity.py` describes VESPER's identity and relationship to Prayag.
 - `app/core/behavior.py` contains behavioral guidance for tone, language,
   memory use, and spoken-friendly replies.
 - `app/core/assistant.py` waits for pending message persistence, gets memory
@@ -314,6 +315,13 @@ the worker manager, and logs the exception without writing the full task text
 to the log. `wait_for_extraction()`, `wait_until_idle()`, or `close()` raises
 when queued work failed. This provides a way for callers to observe errors
 instead of receiving success-shaped results.
+
+Extraction and normal response generation share one prioritized request lock.
+This keeps LLM/GPU inference serialized; when both kinds of work are waiting,
+the next foreground response gets the lock before queued extraction. An
+inference already in progress is allowed to finish. Extraction logs report
+`queue_wait_ms`, `lock_wait_ms`, and extraction duration so queue delay, lock
+contention, and actual extraction time can be distinguished.
 
 ## 7. How embeddings and vector search work
 
@@ -500,10 +508,11 @@ public `get_context()` method delegates to it.
      returned a match;
    - `MEMORY LOOKUP: PARTIAL` if no match was returned but at least one source
      could not be checked.
-6. Adds dated conversation lines and structured facts when available.
+6. Adds structured facts first, then dated or semantic conversation lines.
 7. Truncates overly long message content, then enforces the overall
-   6,000-character ceiling.
-8. Logs counts, sources, query-token count, and elapsed time.
+   6,000-character ceiling. Structured entries are bounded and prioritized so
+   long episodic context does not push durable facts past the limit.
+8. Logs retrieved and injected counts, sources, query-token count, and time.
 
 If one source fails but the other has results, the context includes the
 available evidence and warns the model that one or more sources were
@@ -517,14 +526,14 @@ Example shape:
 ```text
 MEMORY LOOKUP: MATCHES
 
+KNOWN FACTS AND PREFERENCES
+- preference: response_language = English (updated 2026-11-20 09:00:00 UTC)
+
 RELEVANT MEMORIES FROM PREVIOUS CONVERSATIONS
 MATCH means a direct retrieval result.
 CONTEXT means surrounding conversation.
 [MATCH] [2026-11-20 09:30:00 UTC] Prayag: ...
 [CONTEXT] [2026-11-20 09:30:04 UTC] EDITH: ...
-
-KNOWN FACTS AND PREFERENCES
-- preference: response_language = English (updated 2026-11-20 09:00:00 UTC)
 ```
 
 The actual text depends on the query and retrieved records. Messages longer
@@ -539,14 +548,42 @@ Without a status, the model can mistake an empty memory section for a failed
 search, or invent an answer to satisfy the user. The status instructs it to
 answer from retrieved evidence, acknowledge a checked no-match plainly, and
 avoid unsupported claims. If a memory source failed, `PARTIAL` makes that
-difference explicit.
+difference explicit. When structured facts conflict with older episodic
+messages, the system prompt tells the model to prefer the latest structured
+record. Repeated upserts for the same type/key update that record in place;
+legacy duplicate rows with tied timestamps are ranked by the newest row ID.
 
 The status is guidance, not enforcement. The model can still produce an
 incorrect answer. Test the final model output as well as the context.
 
-## 11. Response persona and language behavior
+## 11. Memory and inference diagnostics
 
-`app/core/identity.py` establishes that EDITH is Prayag's personal assistant,
+Logs are single-line and omit message contents and credentials. Retrieval counts
+distinguish records found from complete records that survived formatting and
+were injected into context:
+
+```text
+[MEMORY] retrieval=185.2ms episodic=12 structured=4 injected=6 errors=none top=... query_tokens=7
+[MEMORY] extraction=3200.0ms extracted=3 saved=3 status=success queue_wait_ms=4.1 lock_wait_ms=25.0
+[MEMORY] extraction=18.4ms extracted=0 saved=0 status=failed queue_wait_ms=1.2 lock_wait_ms=0.1
+```
+
+Each actual local or online model request reports the selected provider,
+backend, model, task, and fallback status. Response generation reports the
+provider that produced output and time to its first token:
+
+```text
+[LLM] provider=online_api backend=groq model=<configured-model> task=response fallback=false status=success duration_ms=...
+[LLM] provider=ollama model=<configured-model> task=memory_extraction fallback=true status=selected
+[PERF] response_total=2450.0ms first_token=620.0ms provider=online_api:groq model=<configured-model>
+```
+
+`fast_route` in a response performance line means no LLM request was needed.
+An `n/a` first-token value means no LLM text token was produced.
+
+## 12. Response persona and language behavior
+
+`app/core/identity.py` establishes that VESPER is Prayag's personal assistant,
 technical partner, and digital aide. It also says EDITH is an AI system, must
 not confuse itself with Prayag, and must not claim perfect recall or invented
 experiences.

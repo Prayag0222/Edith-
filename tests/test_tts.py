@@ -14,7 +14,7 @@ try:
     print("\n========== ENGLISH TEST ==========")
 
     tts.speak(
-        "Hello! I am EDITH, your personal artificial "
+        "Hello! I am VESPER, your personal artificial "
         "intelligence assistant. I can help you manage "
         "your projects, answer questions, and perform "
         "your daily tasks. I am ready to assist you."

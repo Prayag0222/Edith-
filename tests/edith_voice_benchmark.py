@@ -431,7 +431,7 @@ def benchmark_piper(model_paths: dict[str, Path], repeats: int = 3) -> dict[str,
     from piper import PiperVoice
 
     test_text = {
-        "english": "Hello. EDITH is ready. How can I help you today?",
+        "english": "Hello. VESPER is ready. How can I help you today?",
         "hindi": "नमस्ते। एडिथ तैयार है। आज मैं आपकी क्या मदद कर सकती हूँ?",
     }
     for language, path in model_paths.items():
@@ -578,7 +578,7 @@ def benchmark_cpu_contention(audio_items, model_sizes, cpu_threads, repeats,
                 return None
             started = now()
             list(piper_voice.synthesize(
-                "EDITH is ready. नमस्ते, मैं आपकी सहायता कर सकती हूँ।"
+                "VESPER is ready. नमस्ते, मैं आपकी सहायता कर सकती हूँ।"
             ))
             return now() - started
 

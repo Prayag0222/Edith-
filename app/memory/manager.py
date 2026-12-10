@@ -10,11 +10,19 @@ class MemoryManager:
         )
 
         self.structured_memory = StructuredMemoryService()
+        self.last_extraction_stats = {
+            "extracted": 0,
+            "saved": 0,
+        }
 
     def process_message(
         self,
         user_message: str,
     ):
+        self.last_extraction_stats = {
+            "extracted": 0,
+            "saved": 0,
+        }
         result = self.extractor.extract(
             user_message
         )
@@ -23,6 +31,7 @@ class MemoryManager:
             "memories",
             [],
         )
+        self.last_extraction_stats["extracted"] = len(memories)
 
         saved_memories = []
 
@@ -33,11 +42,15 @@ class MemoryManager:
                 memory["value"],
             )
 
+            if memory_id is None:
+                raise RuntimeError("Structured-memory upsert returned no ID")
+
             saved_memories.append({
                 "id": memory_id,
                 "type": memory["type"],
                 "key": memory["key"],
                 "value": memory["value"],
             })
+            self.last_extraction_stats["saved"] = len(saved_memories)
 
         return saved_memories

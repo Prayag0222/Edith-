@@ -77,7 +77,7 @@ class MainLifecycleTests(unittest.TestCase):
                 voice,
                 desktop,
                 tray,
-                "EDITH is online.",
+                "VESPER is online.",
                 greeting_played,
             )
         )
@@ -87,12 +87,12 @@ class MainLifecycleTests(unittest.TestCase):
                 voice,
                 desktop,
                 tray,
-                "EDITH is online.",
+                "VESPER is online.",
                 greeting_played,
             )
         )
 
-        tts.speak.assert_called_once_with("EDITH is online.")
+        tts.speak.assert_called_once_with("VESPER is online.")
 
 
 if __name__ == "__main__":

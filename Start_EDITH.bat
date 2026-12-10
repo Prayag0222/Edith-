@@ -1,5 +1,5 @@
 @echo off
-title EDITH - Personal AI Assistant
+title VESPER - Personal AI Assistant
 
 cd /d "%~dp0"
 
@@ -14,7 +14,7 @@ if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
 
 echo.
 echo ========================================
-echo          EDITH v0.1 STARTUP
+echo          VESPER v0.1 STARTUP
 echo ========================================
 echo.
 
@@ -32,7 +32,7 @@ if not exist "%PYTHON%" (
 )
 
 echo [1/2] Virtual environment found.
-echo [2/2] Starting EDITH...
+echo [2/2] Starting VESPER...
 echo.
 
 if defined HIDDEN_MODE goto run_hidden
@@ -42,12 +42,12 @@ if defined HIDDEN_MODE goto run_hidden
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.
 echo ========================================
-echo EDITH process has stopped.
+echo VESPER process has stopped.
 echo ========================================
 pause
 exit /b %EXIT_CODE%
 
 :run_hidden
-echo [%date% %time%] Starting EDITH in hidden mode.>>"%LOG_FILE%"
+echo [%date% %time%] Starting VESPER in hidden mode.>>"%LOG_FILE%"
 "%PYTHON%" -m app.main >>"%LOG_FILE%" 2>&1
 exit /b %ERRORLEVEL%

@@ -13,7 +13,7 @@ export default function StatusIndicator({ state }) {
     <header className="identity-header">
       <div className="flex items-center gap-2.5 whitespace-nowrap">
         <span className="identity-mark" />
-        <span className="identity-name">EDITH</span>
+        <span className="identity-name">VESPER</span>
         <span className="identity-divider" />
         <span className="identity-status">{label}</span>
       </div>

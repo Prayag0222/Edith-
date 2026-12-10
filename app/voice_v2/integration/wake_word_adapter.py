@@ -91,7 +91,17 @@ class WakeWordAdapter:
             )
 
             # Always advance the native model state, including during cooldown.
-            scores = self.oww_model.predict(frame)
+            raw_scores = self.oww_model.predict(frame)
+
+            if isinstance(raw_scores, (tuple, list)):
+                first_item = raw_scores[0] if raw_scores else {}
+                scores: dict[str, float] = first_item if isinstance(first_item, dict) else {"default": float(first_item)}
+            elif isinstance(raw_scores, dict):
+                scores = raw_scores
+            else:
+                scores = {"default": float(raw_scores)}
+
+            score = float(next(iter(scores.values()), 0.0))
             self.last_score = float(next(iter(scores.values()), 0.0))
             now = time.monotonic()
 
@@ -107,7 +117,7 @@ class WakeWordAdapter:
             if self._consecutive_hits >= self.required_consecutive_hits:
                 hits = self._consecutive_hits
                 logger.info(
-                    "[WAKE] Hey EDITH detected | score=%.3f hits=%d",
+                    "[WAKE] Hey VESPER detected | score=%.3f hits=%d",
                     self.last_score,
                     hits,
                 )

@@ -1,6 +1,6 @@
-# EDITH
+# VESPER
 
-EDITH is a local voice assistant. This repository contains application code
+VESPER is a local voice assistant. This repository contains application code
 and model recipes, but deliberately does not contain several large, private,
 or machine-generated files. **A `.gitignore` rule only prevents Git from
 tracking a file; it does not download, build, or recreate it.**
@@ -37,7 +37,7 @@ clone. The application does not automatically fetch all required assets:
 | Ignored path or setting | What a developer needs to know |
 | --- | --- |
 | `models/*` | Untracked model weights are excluded due to size/licensing. Obtain required models from approved sources and place them at the paths expected by the code. `models/llm/Modelfile` is an intentional exception and is tracked; its Ollama base model must still be available separately. |
-| `WAKE_WORD_MODEL_PATH` | The default is `D:\Edith\models\wakeword\hey_edith.onnx`. Supply the compatible ONNX model there, or set this environment variable to its location. See [the wake-word guide](docs/WAKE_WORD_SYSTEM.md). |
+| `WAKE_WORD_MODEL_PATH` | The default is `D:\Edith\models\wakeword\hey_vesper.onnx`. Supply the compatible ONNX model there, or set this environment variable to its location. See [the wake-word guide](docs/WAKE_WORD_SYSTEM.md). |
 | Piper voice models | TTS expects English and Hindi model files plus their companion config files. See `app/voice/tts.py` for exact paths. The Hindi path is under ignored `models/`; the configured English path is outside it. Check which files are tracked before provisioning local weights. |
 | `indic-ov/` | The recognition configuration references `D:\Edith\indic-ov\flex` and `inference_openvino.py`. The ignore rule does not remove files already tracked, but any required untracked assets must be obtained or built separately. |
 | `data/*.db`, `data/*.sqlite*` | Local database and memory state are intentionally not shared. A clone will not contain prior conversations or memories; initialize a local database as required by the app. |

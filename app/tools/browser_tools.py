@@ -4,27 +4,54 @@ import webbrowser
 import re
 import urllib.request
 import time
+import threading
 
 
 _youtube_cache = []
 _launch_last: dict[str, float] = {}
-_launch_lock = None
+_youtube_query_last: dict[str, float] = {}
+_launch_lock = threading.Lock()
 
 
 def _dedupe_launch(url: str) -> bool:
-    global _launch_lock
-    try:
-        import threading
-        if _launch_lock is None:
-            _launch_lock = threading.Lock()
-        with _launch_lock:
-            now = time.monotonic()
-            if now - _launch_last.get(url, 0.0) < 3.0:
-                return True
-            _launch_last[url] = now
-            return False
-    except Exception:
+    with _launch_lock:
+        now = time.monotonic()
+        previous = _launch_last.get(url)
+        if previous is not None and now - previous < 3.0:
+            return True
+        _launch_last[url] = now
         return False
+
+
+def _dedupe_youtube_query(query: str) -> bool:
+    key = " ".join(query.casefold().split())
+    with _launch_lock:
+        now = time.monotonic()
+        expired = [
+            old_key for old_key, timestamp in _youtube_query_last.items()
+            if now - timestamp >= 3.0
+        ]
+        for old_key in expired:
+            del _youtube_query_last[old_key]
+        previous = _youtube_query_last.get(key)
+        if previous is not None and now - previous < 3.0:
+            return True
+        _youtube_query_last[key] = now
+        return False
+
+
+def _youtube_duplicate_result(query: str) -> dict:
+    return {
+        "ok": True,
+        "query": query,
+        "browser": "chrome",
+        "deduplicated": True,
+    }
+
+
+def _open_youtube_search(query: str):
+    url = "https://www.youtube.com/results?search_query=" + urllib_parse.quote(query)
+    return _open_in_chrome(url)
 
 
 def _open(url):
@@ -88,14 +115,17 @@ def search_youtube(query: str):
     query = str(query or "").strip()
     if not query:
         return {"ok": False, "error": "YouTube search query is required"}
-    url = "https://www.youtube.com/results?search_query=" + urllib_parse.quote(query)
-    return _open_in_chrome(url)
+    if _dedupe_youtube_query(query):
+        return _youtube_duplicate_result(query)
+    return _open_youtube_search(query)
 
 
 def play_youtube(query: str):
     query = str(query or "").strip()
     if not query:
         return {"ok": False, "error": "YouTube query is required"}
+    if _dedupe_youtube_query(query):
+        return _youtube_duplicate_result(query)
     try:
         url = "https://www.youtube.com/results?search_query=" + urllib_parse.quote(query)
         with urllib.request.urlopen(url, timeout=4) as response:
@@ -116,10 +146,10 @@ def play_youtube(query: str):
         if _youtube_cache:
             item = _youtube_cache[0]
             return _open_in_chrome(item["url"])
-        return search_youtube(query)
+        return _open_youtube_search(query)
     except Exception:
         pass
-    return search_youtube(query)
+    return _open_youtube_search(query)
 
 
 def play_cached_video(index):

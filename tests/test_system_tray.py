@@ -73,7 +73,7 @@ class SystemTrayTests(unittest.TestCase):
         self.assertTrue(self.tray.is_ready)
         self.assertTrue(self.icon.visible)
         self.assertEqual(self.icon.run_detached_calls, 1)
-        self.assertEqual(self.icon.title, "EDITH - HIBERNATING")
+        self.assertEqual(self.icon.title, "VESPER - HIBERNATING")
         self.assertGreaterEqual(self.icon.update_menu_calls, 1)
         self.assertEqual(
             self.icon.menu.items[2].text,
@@ -93,7 +93,7 @@ class SystemTrayTests(unittest.TestCase):
         self.exit_application.assert_called_once_with()
         self.assertEqual(
             self.icon.notifications,
-            [("Current status: SLEEPING", "EDITH")],
+            [("Current status: SLEEPING", "VESPER")],
         )
 
     def test_stop_is_idempotent(self):
