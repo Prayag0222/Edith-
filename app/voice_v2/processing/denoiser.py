@@ -1,116 +1,157 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 import threading
+from typing import Callable
 
 import numpy as np
+
+from app.core.config import settings
+from app.voice_v2.core.interfaces import (
+    SAMPLE_RATE,
+    audio_buffer,
+    sane_stage_output,
+)
 
 
 logger = logging.getLogger(__name__)
 
-DENOISE_ENABLED = True
-SAMPLE_RATE = 16000
-MODEL_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "models"
-    / "denoiser"
-    / "gtcrn_simple.onnx"
-)
+SUPPORTED_DENOISER_MODES = {"deepfilternet", "rnnoise", "off"}
+DENOISE_ENABLED = settings.AUDIO_DENOISER_MODE != "off"
 
 
-class _GTCRNDenoiser:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._load_attempted = False
-        self._model = None
+class NoiseSuppressor:
+    """Low-latency WebRTC noise suppression with configurable backend intent."""
 
-    def _load(self):
-        if not MODEL_PATH.is_file():
-            logger.warning(
-                "GTCRN model not found at %s; using raw audio",
-                MODEL_PATH,
+    def __init__(
+        self,
+        *,
+        mode: str | None = None,
+        enabled: bool | None = None,
+        aec_noise_suppression_active: bool | Callable[[], bool] = False,
+    ):
+        selected_mode = (mode or settings.AUDIO_DENOISER_MODE).strip().lower()
+        if enabled is not None:
+            selected_mode = selected_mode if enabled else "off"
+        if selected_mode not in SUPPORTED_DENOISER_MODES:
+            raise ValueError(
+                "AUDIO_DENOISER_MODE must be deepfilternet, rnnoise, or off"
             )
-            return
+
+        self.mode = selected_mode
+        self.aec_noise_suppression_active = aec_noise_suppression_active
+        self._processor = None
+        self._frame_size = SAMPLE_RATE // 100
+        self._lock = threading.Lock()
+        self._warning_logged = False
+
+    def _warn_once(self, message: str, *args) -> None:
+        if not self._warning_logged:
+            self._warning_logged = True
+            logger.warning(message, *args)
+
+    def _aec_ns_active(self) -> bool:
+        active = self.aec_noise_suppression_active
+        return bool(active() if callable(active) else active)
+
+    @property
+    def is_active(self) -> bool:
+        return (
+            self.mode != "off"
+            and not self._aec_ns_active()
+            and self._processor is not None
+        )
+
+    def _initialize(self) -> bool:
+        if self._processor is not None:
+            return True
+        try:
+            from aec_audio_processing import AudioProcessor
+
+            processor = AudioProcessor(
+                enable_aec=False,
+                enable_ns=True,
+                enable_agc=False,
+                enable_vad=False,
+            )
+            processor.set_stream_format(SAMPLE_RATE, 1, SAMPLE_RATE, 1)
+            if int(processor.get_frame_size()) != self._frame_size:
+                raise RuntimeError("WebRTC returned an unexpected NS frame size")
+            self._processor = processor
+            self._warn_once(
+                "%s is unavailable for streaming 16 kHz audio; using WebRTC NS",
+                self.mode,
+            )
+            return True
+        except Exception as exc:
+            self._warn_once(
+                "WebRTC noise suppression unavailable; using raw microphone audio: %s",
+                exc,
+            )
+            return False
+
+    def process(
+        self,
+        audio: np.ndarray,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> np.ndarray:
+        if sample_rate != SAMPLE_RATE:
+            return np.asarray(audio, dtype=np.float32).reshape(-1).copy()
 
         try:
-            import sherpa_onnx
+            samples = audio_buffer(audio)
+        except (TypeError, ValueError) as exc:
+            self._warn_once("Invalid denoiser input; returning silence: %s", exc)
+            return np.zeros(np.asarray(audio).size, dtype=np.float32)
 
-            config = sherpa_onnx.OfflineSpeechDenoiserConfig(
-                model=sherpa_onnx.OfflineSpeechDenoiserModelConfig(
-                    gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(
-                        model=str(MODEL_PATH)
-                    ),
-                    debug=False,
-                    num_threads=4,
-                    provider="cpu",
-                )
-            )
-            if not config.validate():
-                logger.error("Invalid GTCRN configuration; using raw audio")
-                return
-
-            self._model = sherpa_onnx.OfflineSpeechDenoiser(config)
-            logger.info("GTCRN speech denoiser loaded on CPU")
-        except Exception:
-            logger.exception("Could not load GTCRN; using raw audio")
-
-    def process(self, audio: np.ndarray, sample_rate: int) -> np.ndarray:
-        samples = np.ascontiguousarray(audio, dtype=np.float32).reshape(-1)
-        if not DENOISE_ENABLED or sample_rate != SAMPLE_RATE or not samples.size:
+        if self.mode == "off":
+            return samples
+        if self._aec_ns_active():
             return samples
 
         with self._lock:
-            if not self._load_attempted:
-                self._load_attempted = True
-                self._load()
-
-            if self._model is None:
+            if not self._initialize():
                 return samples
 
+            processor = self._processor
+            if processor is None:
+                return samples
+
+            output = np.empty_like(samples)
             try:
-                result = self._model(samples, sample_rate)
-                enhanced = np.asarray(
-                    result.samples,
-                    dtype=np.float32,
-                ).reshape(-1)
-                if (
-                    result.sample_rate != SAMPLE_RATE
-                    or not enhanced.size
-                    or enhanced.size != samples.size
-                    or not np.all(np.isfinite(enhanced))
-                ):
-                    logger.warning(
-                        "GTCRN returned invalid audio; using raw audio"
+                for start in range(0, samples.size, self._frame_size):
+                    end = min(start + self._frame_size, samples.size)
+                    frame = samples[start:end]
+                    if frame.size < self._frame_size:
+                        frame = np.pad(
+                            frame,
+                            (0, self._frame_size - frame.size),
+                        )
+                    pcm = np.rint(
+                        np.clip(frame, -1.0, 1.0) * 32767.0
+                    ).astype(np.int16).tobytes()
+                    result = processor.process_stream(pcm)
+                    enhanced = np.frombuffer(result, dtype=np.int16).astype(
+                        np.float32
                     )
-                    return samples
-                source_rms = float(np.sqrt(np.mean(samples * samples)))
-                enhanced_rms = float(np.sqrt(np.mean(enhanced * enhanced)))
-                source_peak = float(np.max(np.abs(samples)))
-                enhanced_peak = float(np.max(np.abs(enhanced)))
-                if (
-                    source_rms > 0.002
-                    and (
-                        enhanced_rms < source_rms * 0.35
-                        or enhanced_peak < source_peak * 0.35
-                    )
-                ):
-                    logger.debug(
-                        "GTCRN over-attenuated audio; using raw audio"
-                    )
-                    return samples
-                return enhanced
-            except Exception:
-                logger.exception("GTCRN inference failed; using raw audio")
-                self._model = None
+                    if enhanced.size != self._frame_size:
+                        raise ValueError("WebRTC NS returned an invalid frame size")
+                    output[start:end] = enhanced[:end - start] / 32768.0
+            except Exception as exc:
+                self._processor = None
+                self._warn_once(
+                    "WebRTC noise suppression failed; using raw microphone audio: %s",
+                    exc,
+                )
                 return samples
 
+        if not sane_stage_output(output, samples.size):
+            self._warn_once("WebRTC NS produced invalid audio; bypassing the stage")
+            return samples
+        return output
 
-_denoiser = _GTCRNDenoiser()
 
-if DENOISE_ENABLED:
-    _denoiser._load_attempted = True
-    _denoiser._load()
+_denoiser = NoiseSuppressor()
 
 
 def denoise_audio(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.ndarray:

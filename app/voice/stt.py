@@ -17,7 +17,7 @@ setup_cuda_runtime()
 
 class SpeechToText:
     """
-    EDITH Speech-to-Text engine.
+    VESPER Speech-to-Text engine.
 
     Features:
         - Adaptive CPU/GPU model selection

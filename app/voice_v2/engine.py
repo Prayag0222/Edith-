@@ -5,10 +5,15 @@ import time
 
 from dataclasses import dataclass
 
+from app.core.config import settings
 from app.voice_v2.core.audio_input import (
     AudioInputConfig,
     AudioInputService,
 )
+from app.voice_v2.core.loopback_input import LoopbackInput
+from app.voice_v2.processing.aec_processor import EchoCanceller
+from app.voice_v2.processing.denoiser import NoiseSuppressor
+from app.voice_v2.processing.speaker_gate import SpeakerGate
 
 from app.voice_v2.detection.endpoint_detector import (
     AdaptiveEndpointDetector,
@@ -43,11 +48,28 @@ class VoiceEngineConfig:
     speech_start_timeout_seconds: float = 7.0
 
     max_utterance_seconds: float = 600.0
+    enable_aec: bool = settings.AUDIO_AEC_ENABLED
+    enable_loopback: bool = settings.AUDIO_AEC_LOOPBACK_ENABLED
+    denoiser_mode: str = settings.AUDIO_DENOISER_MODE
+    enable_agc: bool = settings.AUDIO_AGC_ENABLED
+    enable_speaker_filter: bool = settings.AUDIO_SPEAKER_FILTER_ENABLED
+    enable_gtcrn: bool | None = None
+    speaker_enrollment_path: str | None = (
+        settings.AUDIO_SPEAKER_VOICEPRINT_PATH or None
+    )
+    speaker_similarity_threshold: float = (
+        settings.AUDIO_SPEAKER_SIMILARITY_THRESHOLD
+    )
+    speaker_minimum_rms: float = settings.AUDIO_SPEAKER_MINIMUM_RMS
+    speaker_minimum_snr_db: float = settings.AUDIO_SPEAKER_MINIMUM_SNR_DB
+    agc_target_rms: float = settings.AUDIO_AGC_TARGET_RMS
+    agc_max_gain: float = settings.AUDIO_AGC_MAX_GAIN
+    smart_turn_model_path: str | None = None
 
 
 class VoiceEngine:
     """
-    EDITH Voice Engine v2.
+    VESPER Voice Engine v2.
 
     Responsibilities:
         1. Continuously monitor for the wake word.
@@ -86,6 +108,10 @@ class VoiceEngine:
 
         self._endpoint: AdaptiveEndpointDetector | None = None
         self._subscription = None
+        self._loopback: LoopbackInput | None = None
+        self._echo_canceller: EchoCanceller | None = None
+        self._noise_suppressor: NoiseSuppressor | None = None
+        self._speaker_gate: SpeakerGate | None = None
 
         self._started = False
         self._wake_detected = False
@@ -128,6 +154,47 @@ class VoiceEngine:
                 )
             )
 
+        if self.config.sample_rate == 16000:
+            if self.config.enable_aec and self.config.enable_loopback:
+                self._loopback = LoopbackInput()
+                self._loopback.start()
+            denoiser_mode = self.config.denoiser_mode
+            if self.config.enable_gtcrn is not None:
+                denoiser_mode = (
+                    "deepfilternet" if self.config.enable_gtcrn else "off"
+                )
+            self._echo_canceller = EchoCanceller(
+                (
+                    self._loopback.get_reference
+                    if self._loopback is not None
+                    else None
+                ),
+                enabled=self.config.enable_aec,
+                echo_cancellation_enabled=self.config.enable_aec,
+                stream_delay_ms=settings.AUDIO_AEC_STREAM_DELAY_MS,
+                enable_noise_suppression=denoiser_mode != "off",
+            )
+            self._noise_suppressor = NoiseSuppressor(
+                mode=denoiser_mode,
+                aec_noise_suppression_active=(
+                    lambda: bool(
+                        self._echo_canceller
+                        and self._echo_canceller.is_active
+                        and self._echo_canceller.has_noise_suppression
+                    )
+                ),
+            )
+            self._speaker_gate = SpeakerGate(
+                enrollment_path=self.config.speaker_enrollment_path,
+                similarity_threshold=self.config.speaker_similarity_threshold,
+                minimum_rms=self.config.speaker_minimum_rms,
+                minimum_snr_db=self.config.speaker_minimum_snr_db,
+                enabled=self.config.enable_speaker_filter,
+                agc_enabled=self.config.enable_agc,
+                agc_target_rms=self.config.agc_target_rms,
+                agc_max_gain=self.config.agc_max_gain,
+            )
+
         if self._wake_adapter is None:
             self._wake_adapter = WakeWordAdapter()
 
@@ -136,6 +203,18 @@ class VoiceEngine:
             EndpointConfig(
                 sample_rate=self.config.sample_rate,
                 max_utterance_seconds=self.config.max_utterance_seconds,
+                smart_turn_model_path=self.config.smart_turn_model_path,
+                end_silence_ms=settings.AUDIO_VAD_END_SILENCE_MS,
+                long_speech_end_silence_ms=(
+                    settings.AUDIO_VAD_LONG_SPEECH_END_SILENCE_MS
+                ),
+                adaptive_pause_end_silence_ms=(
+                    settings.AUDIO_VAD_ADAPTIVE_PAUSE_END_SILENCE_MS
+                ),
+                adaptive_after_speech_ms=(
+                    settings.AUDIO_VAD_ADAPTIVE_AFTER_SPEECH_MS
+                ),
+                near_field_rms_floor=settings.AUDIO_VAD_NEAR_FIELD_RMS_FLOOR,
             ),
         )
 
@@ -259,9 +338,15 @@ class VoiceEngine:
 
         # Every conversation turn starts with a clean endpoint detector.
         endpoint.reset()
+        if self._echo_canceller is not None:
+            self._echo_canceller.set_tts_active(False)
+        if self._speaker_gate is not None:
+            self._speaker_gate.set_tts_active(False)
 
-        # Start the inactivity timer after EDITH is ready to listen.
+        # Start the inactivity timer after VESPER is ready to listen.
         listen_started = time.monotonic()
+        aec_ms = 0.0
+        denoise_ms = 0.0
 
         while not self._closed:
 
@@ -298,8 +383,19 @@ class VoiceEngine:
                     "Microphone input overflow during speech capture"
                 )
 
-            # Process the incoming audio through the existing endpoint detector.
-            segment = endpoint.process(chunk.samples)
+            samples = chunk.samples
+            if self._echo_canceller is not None:
+                stage_started = time.perf_counter()
+                samples = self._echo_canceller.process(samples)
+                aec_ms += (time.perf_counter() - stage_started) * 1000
+            if self._noise_suppressor is not None:
+                stage_started = time.perf_counter()
+                samples = self._noise_suppressor.process(samples)
+                denoise_ms += (time.perf_counter() - stage_started) * 1000
+            if self._speaker_gate is not None:
+                samples = self._speaker_gate.process(samples)
+
+            segment = endpoint.process(samples)
 
             if segment is None:
                 continue
@@ -312,7 +408,39 @@ class VoiceEngine:
                 f"utterance ({segment.ended_by})..."
             )
 
-            result = stt.transcribe(segment.audio)
+            wait_ms = (time.monotonic() - listen_started) * 1000
+            stt_started = time.perf_counter()
+            speaker_accepted = (
+                self._speaker_gate is None
+                or self._speaker_gate.accepts_utterance(segment.audio)
+            )
+            result = stt.transcribe(segment.audio) if speaker_accepted else None
+            stt_ms = (time.perf_counter() - stt_started) * 1000
+            active_stages = []
+            if self._echo_canceller is not None and self._echo_canceller.is_active:
+                active_stages.append("aec")
+            if (
+                self._echo_canceller is not None
+                and self._echo_canceller.is_active
+                and self._echo_canceller.has_noise_suppression
+            ):
+                active_stages.append("webrtc_ns")
+            if self._noise_suppressor is not None and self._noise_suppressor.is_active:
+                active_stages.append("webrtc_ns")
+            if self._speaker_gate is not None:
+                active_stages.append("speaker_gate")
+                if self._speaker_gate.is_verification_active:
+                    active_stages.append("speaker_verify")
+            active_stages.extend(("turn_detector", "stt"))
+            logger.info(
+                "Voice turn | aec_ms=%.2f denoise_ms=%.2f wait_ms=%.2f "
+                "stt_ms=%.2f active_stages=%s",
+                aec_ms,
+                denoise_ms,
+                wait_ms,
+                stt_ms,
+                ",".join(active_stages),
+            )
 
             if result is None:
                 print("[STT] No speech recognized.")
@@ -359,20 +487,33 @@ class VoiceEngine:
         if subscription is None:
             return
 
+        if self._echo_canceller is not None:
+            self._echo_canceller.set_tts_active(True)
+        if self._speaker_gate is not None:
+            self._speaker_gate.set_tts_active(True)
+        if self._endpoint is not None:
+            self._endpoint.set_tts_active(True)
+
         # First pass: remove audio accumulated during Piper playback.
         first_discard = subscription.discard_pending()
 
         # Allow the final sound from the speakers to decay before listening.
         # This is a settling period, not a delay during speech recognition.
         tts_tail_seconds = 0.5
-        time.sleep(tts_tail_seconds)
+        try:
+            time.sleep(tts_tail_seconds)
+        finally:
+            if self._echo_canceller is not None:
+                self._echo_canceller.set_tts_active(False)
+            if self._speaker_gate is not None:
+                self._speaker_gate.set_tts_active(False)
+                self._speaker_gate.reset_noise_floor()
+            if self._endpoint is not None:
+                self._endpoint.set_tts_active(False)
+                self._endpoint.reset()
 
         # Second pass: remove audio captured during acoustic settling.
         second_discard = subscription.discard_pending()
-
-        # Reset VAD state so old audio cannot influence the next utterance.
-        if self._endpoint is not None:
-            self._endpoint.reset()
 
         logger.debug(
             "TTS cleanup complete | First discard: %d | "
@@ -463,6 +604,10 @@ class VoiceEngine:
 
         if self._stt is not None:
             self._stt.close()
+
+        if self._loopback is not None:
+            self._loopback.close()
+            self._loopback = None
 
         self._started = False
 

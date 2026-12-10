@@ -13,7 +13,7 @@ VOICES = {
 
 TEST_TEXT = {
     "English Female": (
-        "Hello! I am Edith, your personal AI assistant. "
+        "Hello! I am VESPER, your personal AI assistant. "
         "How can I help you today?"
     ),
     "Hindi Female": (

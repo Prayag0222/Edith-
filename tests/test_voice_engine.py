@@ -44,7 +44,7 @@ def main():
             print(f"\n\n========== TEST {index}: {test['name']} ==========")
             print("Instruction:", test["instruction"])
 
-            print("\n[READY] Say: Hey EDITH")
+            print("\n[READY] Say: Hey VESPER")
 
             wake_started = time.perf_counter()
             detected = engine.wait_for_wake_word()

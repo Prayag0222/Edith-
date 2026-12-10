@@ -27,7 +27,10 @@ class Settings:
         int(os.getenv("EDITH_CLOUD_BACKUP_KEEP", "10")),
     )
 
-    APP_NAME = os.getenv("EDITH_APP_NAME", "EDITH")
+    APP_NAME = os.getenv(
+        "VESPER_APP_NAME",
+        os.getenv("EDITH_APP_NAME", "VESPER"),
+    )
     OLLAMA_BASE_URL = os.getenv(
         "OLLAMA_BASE_URL",
         "http://localhost:11434",
@@ -47,8 +50,11 @@ class Settings:
         )
     )
     STARTUP_GREETING = os.getenv(
-        "EDITH_STARTUP_GREETING",
-        "EDITH is online. All systems are ready.",
+        "VESPER_STARTUP_GREETING",
+        os.getenv(
+            "EDITH_STARTUP_GREETING",
+            "Hi Prayag, I am VESPER, your personal AI assistant.",
+        ),
     )
 
     OLLAMA_THINK = os.getenv(
@@ -57,17 +63,24 @@ class Settings:
 
     HYBRID_ONLINE_ENABLED: bool = os.getenv(
         "HYBRID_ONLINE_ENABLED",
-        "false",
+        "true",
     ).strip().lower() in {"1", "true", "yes", "on"}
-    ONLINE_API_BASE_URL: str = os.getenv("ONLINE_API_BASE_URL", "")
+    ONLINE_API_BASE_URL: str = os.getenv("ONLINE_API_BASE_URL","")
     ONLINE_API_KEY: str = os.getenv("ONLINE_API_KEY", "")
     ONLINE_MODEL: str = os.getenv("ONLINE_MODEL", "")
     ONLINE_TIMEOUT_SECONDS: int = int(
         os.getenv("ONLINE_TIMEOUT_SECONDS", "20")
+        )
+    # Secondary Online Provider (Gemini — native API for AQ. keys)
+    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+    GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+    GEMINI_TIMEOUT_SECONDS: int = int(
+        os.getenv("GEMINI_TIMEOUT_SECONDS", "25")
     )
+
     HYBRID_TTS_ONLINE_ENABLED: bool = os.getenv(
         "HYBRID_TTS_ONLINE_ENABLED",
-        "false",
+        "true",
     ).strip().lower() in {"1", "true", "yes", "on"}
     ONLINE_TTS_ENGLISH_VOICE: str = os.getenv(
         "ONLINE_TTS_ENGLISH_VOICE",
@@ -83,10 +96,10 @@ class Settings:
     POCKET_HINDI_TTS_DIR: str = r"D:\Edith\models\tts\pocket_hindi"
     WAKE_WORD_MODEL_PATH: str = os.getenv(
         "WAKE_WORD_MODEL_PATH",
-        r"D:\Edith\models\wakeword\hey_edith.onnx",
+        r"D:\Edith\models\wakeword\hey_vesper.onnx",
     )
     WAKE_WORD_THRESHOLD: float = float(
-        os.getenv("WAKE_WORD_THRESHOLD", "0.50")
+        os.getenv("WAKE_WORD_THRESHOLD", "0.80")
     )
     WAKE_WORD_VAD_THRESHOLD: float = float(
         os.getenv("WAKE_WORD_VAD_THRESHOLD", "0.0")
@@ -104,5 +117,67 @@ class Settings:
         os.getenv("WAKE_WORD_VERIFIER_THRESHOLD", "0.30")
     )
 
+    AUDIO_DENOISER_MODE: str = os.getenv(
+        "AUDIO_DENOISER_MODE",
+        "deepfilternet",
+    ).strip().lower()
+    AUDIO_AGC_ENABLED: bool = os.getenv(
+        "AUDIO_AGC_ENABLED",
+        "true",
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    AUDIO_AGC_TARGET_RMS: float = float(
+        os.getenv("AUDIO_AGC_TARGET_RMS", "0.04")
+    )
+    AUDIO_AGC_MAX_GAIN: float = float(
+        os.getenv("AUDIO_AGC_MAX_GAIN", "3.0")
+    )
+    AUDIO_AEC_ENABLED: bool = os.getenv(
+        "AUDIO_AEC_ENABLED",
+        "true",
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    AUDIO_AEC_LOOPBACK_ENABLED: bool = os.getenv(
+        "AUDIO_AEC_LOOPBACK_ENABLED",
+        "true",
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    AUDIO_AEC_STREAM_DELAY_MS: int = int(
+        os.getenv("AUDIO_AEC_STREAM_DELAY_MS", "50")
+    )
+    AUDIO_SPEAKER_FILTER_ENABLED: bool = os.getenv(
+        "AUDIO_SPEAKER_FILTER_ENABLED",
+        "true",
+    ).strip().lower() in {"1", "true", "yes", "on"}
+    AUDIO_SPEAKER_VOICEPRINT_PATH: str = os.getenv(
+        "AUDIO_SPEAKER_VOICEPRINT_PATH",
+        "",
+    ).strip()
+    AUDIO_SPEAKER_MINIMUM_RMS: float = float(
+        os.getenv("AUDIO_SPEAKER_MINIMUM_RMS", "0.001")
+    )
+    AUDIO_SPEAKER_MINIMUM_SNR_DB: float = float(
+        os.getenv("AUDIO_SPEAKER_MINIMUM_SNR_DB", "4.0")
+    )
+    AUDIO_SPEAKER_SIMILARITY_THRESHOLD: float = float(
+        os.getenv("AUDIO_SPEAKER_SIMILARITY_THRESHOLD", "0.82")
+    )
+    AUDIO_VAD_END_SILENCE_MS: int = int(
+        os.getenv("AUDIO_VAD_END_SILENCE_MS", "700")
+    )
+    AUDIO_VAD_LONG_SPEECH_END_SILENCE_MS: int = int(
+        os.getenv("AUDIO_VAD_LONG_SPEECH_END_SILENCE_MS", "1800")
+    )
+    AUDIO_VAD_ADAPTIVE_PAUSE_END_SILENCE_MS: int = int(
+        os.getenv("AUDIO_VAD_ADAPTIVE_PAUSE_END_SILENCE_MS", "2000")
+    )
+    AUDIO_VAD_ADAPTIVE_AFTER_SPEECH_MS: int = int(
+        os.getenv("AUDIO_VAD_ADAPTIVE_AFTER_SPEECH_MS", "1200")
+    )
+    AUDIO_VAD_NEAR_FIELD_RMS_FLOOR: float = float(
+        os.getenv("AUDIO_VAD_NEAR_FIELD_RMS_FLOOR", "0.001")
+    )
+
+    if AUDIO_DENOISER_MODE not in {"deepfilternet", "rnnoise", "off"}:
+        raise ValueError(
+            "AUDIO_DENOISER_MODE must be deepfilternet, rnnoise, or off"
+        )
 
 settings = Settings()

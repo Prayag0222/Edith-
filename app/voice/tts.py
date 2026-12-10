@@ -36,7 +36,7 @@ class _SpeechPosition:
 
 class TextToSpeech:
     """
-    EDITH Text-to-Speech engine.
+    VESPER Text-to-Speech engine.
 
     English:
         Piper Lessac Medium

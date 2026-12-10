@@ -91,10 +91,10 @@ class BackgroundMemoryWorkerTests(unittest.TestCase):
         self.assertEqual(manager.messages, ["Remember this."])
 
     def test_foreground_streams_share_worker_request_lock(self):
-        class Edith:
+        class Vesper:
             def get_identity(self):
                 return {
-                    "name": "EDITH",
+                    "name": "VESPER",
                     "creator": "Prayag",
                     "administrator": "Prayag",
                 }
@@ -102,7 +102,7 @@ class BackgroundMemoryWorkerTests(unittest.TestCase):
             def get_self_description(self):
                 return "assistant"
 
-        client = OllamaClient(Edith())
+        client = OllamaClient(Vesper())
         worker = BackgroundMemoryWorker(object(), object(), client)
         self.assertIs(worker.llm_lock, client.request_lock)
         worker.close()

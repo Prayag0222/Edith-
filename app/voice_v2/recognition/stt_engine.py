@@ -177,7 +177,7 @@ class SpeechToTextEngine(STTBackend):
         input_duration = source.size / self.config.sample_rate
 
         if self.audio_processor.analyze(source).is_silent:
-            logger.info(
+            logger.debug(
                 "STT skipped silent audio | denoise_ms=%.2f",
                 denoise_ms,
             )
@@ -195,12 +195,6 @@ class SpeechToTextEngine(STTBackend):
 
             model = self.model_manager.get_model()
 
-            logger.info(
-                "STT inference started | language=%s mode=%s device=CPU",
-                selected_language,
-                selected_mode,
-            )
-
             try:
                 output = model.transcribe(
                     source,
@@ -213,12 +207,6 @@ class SpeechToTextEngine(STTBackend):
                 raise
 
             stt_seconds = time.perf_counter() - started
-
-            logger.info(
-                "STT timings | denoise_ms=%.2f inference_ms=%.2f",
-                denoise_ms,
-                stt_seconds * 1000,
-            )
 
         text = (output.get("text") or "").strip()
 

@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 MAX_MEMORY_CONTEXT_CHARS = 6000
 MAX_MEMORY_MESSAGE_CHARS = 800
+MAX_STRUCTURED_MEMORY_LINE_CHARS = 500
 
 
 # --------------------------------------------------
@@ -231,7 +232,8 @@ class MemoryService:
             if matching_count:
                 rank = (
                     matching_count,
-                    memory["updated_at"],
+                    str(memory.get("updated_at") or ""),
+                    int(memory.get("id") or 0),
                 )
                 identity = (
                     memory["type"].casefold(),
@@ -272,6 +274,8 @@ class MemoryService:
             if not content:
                 continue
 
+            content = " ".join(content.split())
+
             if len(content) > MAX_MEMORY_MESSAGE_CHARS:
                 content = (
                     content[:MAX_MEMORY_MESSAGE_CHARS].rstrip()
@@ -280,7 +284,7 @@ class MemoryService:
 
             role = memory.get("role")
 
-            speaker = "Prayag" if role == "user" else "EDITH"
+            speaker = "Prayag" if role == "user" else "VESPER"
 
             marker = (
                 "MATCH"
@@ -367,6 +371,32 @@ class MemoryService:
 
         sections = [memory_status]
 
+        # Durable facts take precedence over episodic records when context is
+        # bounded. Keep each structured entry on one short line so it survives
+        # the final context limit before older conversation snippets.
+        structured_lines = []
+        if structured_memories:
+            structured_lines = ["KNOWN FACTS AND PREFERENCES"]
+            for memory in structured_memories:
+                memory_type = " ".join(str(memory["type"]).split())
+                key = " ".join(str(memory["key"]).split())
+                value = " ".join(str(memory["value"]).split())
+                line = (
+                    f"- {memory_type}: {key} = {value}"
+                    + (
+                        f" (updated {memory['updated_at']} UTC)"
+                        if memory.get("updated_at")
+                        else ""
+                    )
+                )
+                if len(line) > MAX_STRUCTURED_MEMORY_LINE_CHARS:
+                    line = (
+                        line[:MAX_STRUCTURED_MEMORY_LINE_CHARS - 3].rstrip()
+                        + "..."
+                    )
+                structured_lines.append(line)
+            sections.append("\n".join(structured_lines))
+
         # Historical conversation context
         if time_range is not None:
 
@@ -425,21 +455,6 @@ class MemoryService:
                     + "\n".join(semantic_lines)
                 )
 
-        if structured_memories:
-            structured_lines = [
-                "KNOWN FACTS AND PREFERENCES"
-            ]
-            structured_lines.extend(
-                f"- {memory['type']}: {memory['key']} = {memory['value']}"
-                + (
-                    f" (updated {memory['updated_at']} UTC)"
-                    if memory.get("updated_at")
-                    else ""
-                )
-                for memory in structured_memories
-            )
-            sections.append("\n".join(structured_lines))
-
         context = (
             "\n\n".join(sections)
             if sections
@@ -462,17 +477,30 @@ class MemoryService:
             for memory in matching_memories[:3]
         ]
 
+        injected_episodic = sum(
+            line.startswith(("[MATCH] ", "[CONTEXT] "))
+            for line in context.splitlines()
+        )
+        injected_structured = 0
+        if "KNOWN FACTS AND PREFERENCES\n" in context:
+            structured_section = context.split(
+                "KNOWN FACTS AND PREFERENCES\n",
+                1,
+            )[1].split("\n\n", 1)[0]
+            injected_structured = sum(
+                line.startswith("- ") for line in structured_section.splitlines()
+            )
+
         logger.info(
-            "[MEMORY] Retrieval | type=%s | returned=%s | "
-            "structured=%s | errors=%s | top=%s | "
-            "query_tokens=%s | ms=%.1f",
-            "date-range" if time_range is not None else "semantic/recent",
+            "[MEMORY] retrieval=%.1fms episodic=%d structured=%d "
+            "injected=%d errors=%s top=%s query_tokens=%d",
+            (time.perf_counter() - started_at) * 1000,
             len(memories),
             len(structured_memories),
+            injected_episodic + injected_structured,
             ",".join(retrieval_errors) or "none",
             ",".join(top_sources) or "none",
             len(text.split()),
-            (time.perf_counter() - started_at) * 1000,
         )
 
         return context

@@ -10,7 +10,7 @@ from openwakeword.utils import AudioFeatures
 
 class WakeWordDetector:
     """
-    Low-latency EDITH wake-word detector.
+    Low-latency VESPER wake-word detector.
 
     Features:
         - Frozen custom ONNX wake-word model
@@ -26,7 +26,7 @@ class WakeWordDetector:
 
     def __init__(
         self,
-        wake_word: str = "hey_edith",
+        wake_word: str = "hey_vesper",
         sample_rate: int = 16000,
         chunk_size: int = 8000,
         threshold: float = 0.90,
@@ -64,7 +64,7 @@ class WakeWordDetector:
         project_root = Path(__file__).resolve().parents[2]
         model_dir = project_root / "models" / "wakeword"
 
-        wake_model_path = model_dir / "hey_edith.onnx"
+        wake_model_path = model_dir / "hey_vesper.onnx"
         melspec_path = model_dir / "melspectrogram.onnx"
         embedding_path = model_dir / "embedding_model.onnx"
 
@@ -338,7 +338,7 @@ class WakeWordDetector:
                 self.last_detection_time = now
 
                 print(
-                    f"\n[WAKE] Hey EDITH detected "
+                    f"\n[WAKE] Hey VESPER detected "
                     f"| Score: {score:.4f}"
                 )
 

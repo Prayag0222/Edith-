@@ -139,25 +139,25 @@ def play_startup_greeting_once(
         raise RuntimeError("Microphone is not ready for the startup greeting.")
 
     if not tray.is_ready:
-        raise RuntimeError("EDITH tray icon is not ready for the startup greeting.")
+        raise RuntimeError("VESPER tray icon is not ready for the startup greeting.")
 
     if not desktop._ready.wait(timeout=desktop.BRIDGE_TIMEOUT):
         greeting_played.set()
         logger.warning(
-            "Startup greeting skipped because the EDITH UI bridge is not ready"
+            "Startup greeting skipped because the VESPER UI bridge is not ready"
         )
         return False
 
     if not str(greeting).strip():
         greeting_played.set()
-        logger.info("EDITH startup greeting is disabled")
+        logger.info("VESPER startup greeting is disabled")
         return False
 
     greeting_played.set()
     try:
         tts.speak(greeting)
     except Exception:
-        logger.exception("EDITH startup greeting failed")
+        logger.exception("VESPER startup greeting failed")
         return False
 
     return True
@@ -217,7 +217,7 @@ def run_assistant(
                     "Waiting for wake word.\n"
                 )
 
-                # Hide the popup without stopping EDITH.
+                # Hide the popup without stopping VESPER.
                 ui.sleep()
                 lifecycle.sleep()
 
@@ -248,7 +248,7 @@ def run_assistant(
             if is_sleep_command(user_input):
 
                 print(
-                    "[SLEEP] EDITH is waiting for the wake word."
+                    "[SLEEP] VESPER is waiting for the wake word."
                 )
 
                 voice.return_to_wake_word_mode()
@@ -272,7 +272,7 @@ def run_assistant(
                     lifecycle.hibernate_now()
                 except Exception:
                     logger.warning(
-                        "Manual hibernation failed; EDITH remains in wake-word mode."
+                        "Manual hibernation failed; VESPER remains in wake-word mode."
                     )
 
                 break
@@ -283,7 +283,7 @@ def run_assistant(
 
             if is_shutdown_command(user_input):
 
-                print("EDITH: Goodbye.")
+                print("VESPER: Goodbye.")
 
                 ui.activate("SPEAKING")
 
@@ -318,17 +318,13 @@ def run_assistant(
 
             worker.start()
 
-            print("EDITH: ", end="", flush=True)
+            print("VESPER: ", end="", flush=True)
 
             ui.desktop.clear_response()
 
             speech_buffer = ""
             response_text = ""
             speech_cursor = 0
-            response_started = time.perf_counter()
-            first_response_ms = None
-            response_chars = 0
-
             speaking_started = False
 
             try:
@@ -343,16 +339,6 @@ def run_assistant(
 
                     print(chunk, end="", flush=True)
                     response_text += chunk
-                    response_chars += len(chunk)
-
-                    if first_response_ms is None:
-                        first_response_ms = (
-                            time.perf_counter() - response_started
-                        ) * 1000
-                        logger.info(
-                            "Response first text chunk | elapsed_ms=%.2f",
-                            first_response_ms,
-                        )
 
                     ui.desktop.append_response(chunk)
 
@@ -419,20 +405,6 @@ def run_assistant(
                 print("\n")
 
             finally:
-
-                first_text_label = (
-                    "n/a"
-                    if first_response_ms is None
-                    else f"{first_response_ms:.2f}"
-                )
-                logger.info(
-                    "Response stream timing | first_text_ms=%s total_ms=%.2f "
-                    "characters=%d",
-                    first_text_label,
-                    (time.perf_counter() - response_started) * 1000,
-                    response_chars,
-                )
-
                 # Tell Piper that response generation is complete.
                 speech_queue.put(None)
 
@@ -447,7 +419,7 @@ def run_assistant(
 
             voice.prepare_for_next_turn()
 
-            # EDITH is ready for another user utterance.
+            # VESPER is ready for another user utterance.
             ui.set_state("LISTENING")
 
 
@@ -517,7 +489,7 @@ def main():
     instance_guard = SingleInstanceGuard()
     if not instance_guard.acquire():
         logger.warning("EDITH is already running; ignoring duplicate launch.")
-        print("EDITH is already running.")
+        print("VESPER is already running.")
         return
 
     with ExitStack() as cleanup:
@@ -586,7 +558,7 @@ def main():
 
         voice.start()
         if not voice.get_stats().get("running"):
-            raise RuntimeError("EDITH microphone stream did not start.")
+            raise RuntimeError("VESPER microphone stream did not start.")
         lifecycle.start()
         tray.start()
 
@@ -596,17 +568,17 @@ def main():
 
         if llm.is_available():
 
-            print("EDITH is ready — Local AI: Online\n")
+            print("VESPER is ready — Local AI: Online\n")
 
         else:
 
-            print("EDITH is ready — Local AI: Offline\n")
+            print("VESPER is ready — Local AI: Offline\n")
 
         print("Continuous Conversation Mode enabled.")
-        print("Say 'Hey EDITH' to start.")
+        print("Say 'Hey VESPER' to start.")
         print("Say 'sleep', 'stop', or 'go to sleep' to wait.")
         print("Say 'hibernate' to release the Whisper model.")
-        print("Say 'exit' to stop EDITH.\n")
+        print("Say 'exit' to stop VESPER.\n")
 
         greeting_played = threading.Event()
 

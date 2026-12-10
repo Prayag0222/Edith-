@@ -4,4 +4,4 @@ PARAMETER temperature 0.7
 PARAMETER top_p 0.8
 PARAMETER top_k 20
 PARAMETER repeat_penalty 1.1
-PARAMETER num_ctx 2048
+PARAMETER num_ctx 4096

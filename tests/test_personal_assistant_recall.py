@@ -99,6 +99,29 @@ class PersonalAssistantRecallTests(unittest.TestCase):
             [],
         )
 
+    def test_structured_memory_search_prefers_newer_duplicate_on_timestamp_tie(self):
+        service = MemoryService.__new__(MemoryService)
+        old_memory = {
+            "id": 4,
+            "type": "preference",
+            "key": "preferred_language",
+            "value": "English",
+            "updated_at": "2026-12-08 10:00:00",
+        }
+        updated_memory = {
+            **old_memory,
+            "id": 9,
+            "value": "Hindi",
+        }
+        service.structured_memory = _StructuredMemory(
+            [old_memory, updated_memory]
+        )
+
+        self.assertEqual(
+            service.search_structured_memories("What is my preferred language?"),
+            [updated_memory],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@ as well as people maintaining EDITH.
 
 ## 1. What this system does
 
-The wake-word detector listens for one trained phrase: **"Hey EDITH."** It
+The wake-word detector listens for one trained phrase: **"Hey VESPER."** It
 does not transcribe arbitrary speech, understand commands, or talk to an LLM.
 Its job is to continuously score microphone audio and tell the voice engine
 when the phrase is likely present.

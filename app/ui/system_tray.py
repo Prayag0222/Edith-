@@ -26,7 +26,7 @@ class EdithSystemTray:
         self.icon_path = Path(icon_path)
         if not self.icon_path.is_file():
             raise FileNotFoundError(
-                f"EDITH tray icon not found: {self.icon_path}"
+                f"VESPER tray icon not found: {self.icon_path}"
             )
 
         self._open_ui = open_ui
@@ -44,8 +44,8 @@ class EdithSystemTray:
             image = source.convert("RGBA")
 
         menu = pystray.Menu(
-            pystray.MenuItem("Open EDITH", self._on_open),
-            pystray.MenuItem("Hide EDITH", self._on_hide),
+            pystray.MenuItem("Open VESPER", self._on_open),
+            pystray.MenuItem("Hide VESPER", self._on_hide),
             pystray.MenuItem(
                 lambda item: f"Current status: {self._status}",
                 self._on_show_status,
@@ -53,7 +53,7 @@ class EdithSystemTray:
             pystray.MenuItem("Exit", self._on_exit),
         )
         self._icon = pystray.Icon(
-            "EDITH",
+            "VESPER",
             icon=image,
             title=self._title,
             menu=menu,
@@ -74,14 +74,14 @@ class EdithSystemTray:
 
     @property
     def _title(self) -> str:
-        return f"EDITH - {self._status}"
+        return f"VESPER - {self._status}"
 
     def start(self) -> None:
         with self._lock:
             if self._started:
                 return
             if self._stopped:
-                raise RuntimeError("EDITH tray has already been stopped.")
+                raise RuntimeError("VESPER tray has already been stopped.")
             if self._starting:
                 wait_for_start = True
             else:
@@ -100,13 +100,13 @@ class EdithSystemTray:
             self._icon.stop()
             with self._lock:
                 self._starting = False
-            raise TimeoutError("EDITH tray icon did not become visible.")
+            raise TimeoutError("VESPER tray icon did not become visible.")
 
         if self._startup_error is not None:
             self._icon.stop()
             with self._lock:
                 self._starting = False
-            raise RuntimeError("EDITH tray icon failed to start.") from self._startup_error
+            raise RuntimeError("VESPER tray icon failed to start.") from self._startup_error
 
         with self._lock:
             self._starting = False
@@ -154,7 +154,7 @@ class EdithSystemTray:
         message = f"Current status: {self.status}"
         try:
             if icon.HAS_NOTIFICATION:
-                icon.notify(message, "EDITH")
+                icon.notify(message, "VESPER")
             else:
                 logger.info(message)
         except Exception:

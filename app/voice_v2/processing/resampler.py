@@ -8,14 +8,20 @@ except ImportError:
     soxr = None
 
 
+def _require_soxr():
+    module = soxr
+    if module is None:
+        raise ImportError(
+            "python-soxr is required. Install it with: pip install soxr"
+        )
+    return module
+
+
 class AudioResampler:
     """High-quality streaming/offline resampling using python-soxr."""
 
     def __init__(self, quality: str = "HQ"):
-        if soxr is None:
-            raise ImportError(
-                "python-soxr is required. Install it with: pip install soxr"
-            )
+        _require_soxr()
         self.quality = quality
 
     def resample(
@@ -29,7 +35,7 @@ class AudioResampler:
         samples = np.asarray(audio, dtype=np.float32).reshape(-1)
         if samples.size == 0 or input_rate == output_rate:
             return samples.copy()
-        converted = soxr.resample(
+        converted = _require_soxr().resample(
             samples,
             input_rate,
             output_rate,
@@ -42,7 +48,7 @@ class AudioResampler:
             raise ValueError("Sample rates must be positive")
         if input_rate == output_rate:
             return None
-        return soxr.ResampleStream(
+        return _require_soxr().ResampleStream(
             input_rate,
             output_rate,
             num_channels=1,

@@ -13,7 +13,7 @@ Microphone
    |
    v
 Wake Word Detection
-"Hey EDITH" using raw 16 kHz audio
+"Hey VESPER" using raw 16 kHz audio
    |
    v
 Speech Capture and Endpointing
@@ -101,7 +101,7 @@ shorter, faster spoken responses while keeping native Ollama tool-call support.
 
 ### Personality and system prompt
 
-`app/core/behavior.py` contains `EDITH_BEHAVIOR`. This personality is inserted
+`app/core/behavior.py` contains `VESPER_BEHAVIOR`. This personality is inserted
 as the final part of the system prompt in `llm/client.py`, after identity,
 self-description, memory context, and communication rules. That placement makes
 the style instructions recent and easy for the model to follow.

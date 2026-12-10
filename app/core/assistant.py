@@ -1,12 +1,12 @@
-from app.core.identity import EDITH_IDENTITY
+from app.core.identity import VESPER_IDENTITY
 
 
-class EdithAssistant:
+class VesperAssistant:
     def __init__(self):
-        self.name = "EDITH"
+        self.name = "VESPER"
         self.creator = "Prayag"
         self.administrator = "Prayag"
-        self.identity = EDITH_IDENTITY
+        self.identity = VESPER_IDENTITY
 
     def get_identity(self):
         return {
@@ -72,3 +72,6 @@ class EdithAssistant:
                 user_input,
             )
         ).strip()
+
+
+EdithAssistant = VesperAssistant
