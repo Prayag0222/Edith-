@@ -5,6 +5,9 @@ import time
 
 from app.memory.workers.persistence_worker import PersistenceWorker
 from app.memory.workers.extraction_worker import ExtractionWorker
+from app.memory.workers.maintenance_worker import MemoryMaintenanceWorker
+from app.experience.store import ExperienceStore
+from app.experience.worker import ExperienceWorker
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +18,7 @@ class BackgroundMemoryWorker:
 
         self.persistence_queue = queue.Queue()
         self.extraction_queue = queue.Queue()
+        self.maintenance_queue = queue.Queue(maxsize=100)
 
         self.shutdown_event = threading.Event()
         self.submission_lock = threading.Lock()
@@ -22,6 +26,8 @@ class BackgroundMemoryWorker:
 
         self.persistence_errors = []
         self.extraction_errors = []
+        self.maintenance_errors = []
+        self.experience_worker = ExperienceWorker(ExperienceStore())
 
         self._stop_signals_sent = False
 
@@ -30,9 +36,17 @@ class BackgroundMemoryWorker:
             memory_service
         )
 
+        structured_memory = getattr(memory_manager, "structured_memory", None)
+        self.maintenance_worker = (
+            MemoryMaintenanceWorker(structured_memory)
+            if structured_memory is not None
+            else None
+        )
+
         self.extraction_worker = ExtractionWorker(
             memory_manager,
             llm,
+            maintenance_submitter=self._schedule_maintenance,
         )
 
         # Independent worker threads.
@@ -56,8 +70,19 @@ class BackgroundMemoryWorker:
             daemon=False,
         )
 
+        self.maintenance_thread = None
+        if self.maintenance_worker is not None:
+            self.maintenance_thread = threading.Thread(
+                target=self.maintenance_worker.run,
+                args=(self.maintenance_queue, self._record_maintenance_error),
+                name="EDITH-Memory-Maintenance-Worker",
+                daemon=False,
+            )
+
         self.persistence_thread.start()
         self.extraction_thread.start()
+        if self.maintenance_thread is not None:
+            self.maintenance_thread.start()
 
     # ================================================
     # ERROR MANAGEMENT
@@ -72,10 +97,9 @@ class BackgroundMemoryWorker:
             })
 
         task_kind = (
-            task.get(
-                "role",
-                "extraction" if "message" in task else "message",
-            )
+            task.get("kind")
+            or task.get("role")
+            or ("extraction" if "message" in task else "message")
             if isinstance(task, dict)
             else "extraction"
         )
@@ -103,6 +127,27 @@ class BackgroundMemoryWorker:
             task,
             error,
         )
+
+    def _record_maintenance_error(self, task, error):
+        self._record_error(
+            self.maintenance_errors,
+            task,
+            error,
+        )
+
+    def _schedule_maintenance(self, memory_keys):
+        if self.maintenance_worker is None or not memory_keys:
+            return
+        task = {
+            "kind": "maintenance",
+            "memory_keys": list(dict.fromkeys(memory_keys)),
+        }
+        try:
+            self.maintenance_queue.put_nowait(task)
+        except queue.Full:
+            logger.warning(
+                "[MEMORY] Consolidation queue is full; this pass was skipped"
+            )
 
     def _raise_errors(self, error_list, worker_name):
 
@@ -179,6 +224,26 @@ class BackgroundMemoryWorker:
                 "source_reference": source_reference,
             })
 
+    def submit_maintenance(self, memory_keys=None):
+        if self.maintenance_worker is None:
+            raise RuntimeError("Structured memory maintenance is unavailable")
+        with self.submission_lock:
+            self._ensure_running()
+            try:
+                self.maintenance_queue.put_nowait({
+                    "kind": "maintenance",
+                    "memory_keys": memory_keys,
+                })
+            except queue.Full as error:
+                raise RuntimeError(
+                    "Memory maintenance queue is full"
+                ) from error
+
+    def submit_experience(self, trace):
+        with self.submission_lock:
+            self._ensure_running()
+            self.experience_worker.submit(trace)
+
     # ================================================
     # WAIT OPERATIONS
     # ================================================
@@ -205,6 +270,9 @@ class BackgroundMemoryWorker:
 
         self.persistence_queue.join()
         self.extraction_queue.join()
+        if self.maintenance_worker is not None:
+            self.maintenance_queue.join()
+        self.experience_worker.wait_until_idle()
 
         self._raise_errors(
             self.persistence_errors,
@@ -216,6 +284,11 @@ class BackgroundMemoryWorker:
             "Extraction worker",
         )
 
+        self._raise_errors(
+            self.maintenance_errors,
+            "Memory maintenance worker",
+        )
+
     # ================================================
     # STATUS
     # ================================================
@@ -225,8 +298,15 @@ class BackgroundMemoryWorker:
         return {
             "persistence_pending": self.persistence_queue.qsize(),
             "extraction_pending": self.extraction_queue.qsize(),
+            "maintenance_pending": self.maintenance_queue.qsize(),
             "persistence_running": self.persistence_thread.is_alive(),
             "extraction_running": self.extraction_thread.is_alive(),
+            "maintenance_running": (
+                self.maintenance_thread is not None
+                and self.maintenance_thread.is_alive()
+            ),
+            "experience_pending": self.experience_worker.tasks.qsize(),
+            "experience_running": self.experience_worker.thread.is_alive(),
             "shutting_down": self.shutdown_event.is_set(),
         }
 
@@ -253,12 +333,20 @@ class BackgroundMemoryWorker:
 
             self.persistence_queue.join()
             self.extraction_queue.join()
+            if self.maintenance_worker is not None:
+                self.maintenance_queue.join()
 
             self.persistence_queue.put(None)
             self.extraction_queue.put(None)
+            if self.maintenance_worker is not None:
+                self.maintenance_queue.put(None)
 
         self.persistence_thread.join(timeout)
         self.extraction_thread.join(timeout)
+        if self.maintenance_thread is not None:
+            self.maintenance_thread.join(timeout)
+
+        self.experience_worker.close(timeout)
 
         if self.persistence_thread.is_alive():
             raise TimeoutError(
@@ -270,6 +358,12 @@ class BackgroundMemoryWorker:
                 "Extraction worker did not stop"
             )
 
+        if (
+            self.maintenance_thread is not None
+            and self.maintenance_thread.is_alive()
+        ):
+            raise TimeoutError("Memory maintenance worker did not stop")
+
         self._raise_errors(
             self.persistence_errors,
             "Persistence worker",
@@ -278,4 +372,9 @@ class BackgroundMemoryWorker:
         self._raise_errors(
             self.extraction_errors,
             "Extraction worker",
+        )
+
+        self._raise_errors(
+            self.maintenance_errors,
+            "Memory maintenance worker",
         )

@@ -8,9 +8,10 @@ logger = logging.getLogger(__name__)
 
 class ExtractionWorker:
 
-    def __init__(self, memory_manager, llm=None):
+    def __init__(self, memory_manager, llm=None, maintenance_submitter=None):
 
         self.memory_manager = memory_manager
+        self.maintenance_submitter = maintenance_submitter
 
         self.llm_lock = (
             getattr(llm, "request_lock", None)
@@ -112,6 +113,23 @@ class ExtractionWorker:
             queue_wait_ms,
             lock_wait_ms,
         )
+
+        if saved_count and callable(self.maintenance_submitter):
+            memory_keys = [
+                (item["type"], item["key"])
+                for item in (result or [])
+                if isinstance(item, dict)
+                and isinstance(item.get("type"), str)
+                and isinstance(item.get("key"), str)
+            ]
+            if memory_keys:
+                try:
+                    self.maintenance_submitter(memory_keys)
+                except Exception:
+                    logger.warning(
+                        "[MEMORY] Could not schedule background consolidation",
+                        exc_info=True,
+                    )
 
         return saved_count
 

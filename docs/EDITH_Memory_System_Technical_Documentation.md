@@ -134,7 +134,8 @@ in the limitations section.
   - Opens short-lived connections with a 5-second SQLite timeout, foreign
     keys enabled, a 5-second busy timeout, and `synchronous=NORMAL`.
   - Enables WAL (write-ahead logging) for connections and initializes the
-    version 3 schema, required indexes, and an optional FTS5 index
+    version 4 schema, required indexes, an optional FTS5 index, and structured
+    memory relationship records
     transactionally. Existing messages are backfilled into FTS5 on creation.
   - `initialize_database()` creates tables and indexes if they do not exist.
     Application startup must call it before memory operations. A store method
@@ -173,8 +174,11 @@ in the limitations section.
 - `app/memory/workers/persistence_worker.py`: consumes message-save jobs.
 - `app/memory/workers/extraction_worker.py`: consumes extraction jobs and
   serializes their LLM call with the LLM request lock when provided.
+- `app/memory/workers/maintenance_worker.py`: runs bounded duplicate
+  consolidation outside the response and inference paths.
 - `app/memory/workers/worker_manager.py`: owns queues, worker threads, error
-  reporting, wait operations, and orderly shutdown.
+  reporting, wait operations, and orderly shutdown, including the separate
+  maintenance queue.
 
 ### Response identity and behavior
 
@@ -192,7 +196,7 @@ model rather than assuming a constant is automatically applied.
 
 ## 5. SQLite data model
 
-`initialize_database()` creates three core tables and, when available, one
+`initialize_database()` creates four core tables and, when available, one
 optional FTS5 virtual table:
 
 ### `messages`
@@ -212,7 +216,7 @@ so a message can persist even if its embedding cannot be created or saved.
 
 ### `message_fts` (optional FTS5 virtual table)
 
-The schema version 3 migration creates an external-content FTS5 index over
+The schema version 4 migration creates an external-content FTS5 index over
 `messages.content` when SQLite includes FTS5. Insert, update, and delete
 triggers keep it synchronized; initial creation rebuilds the index from
 existing messages. It is an index only: message content remains authoritative
@@ -247,12 +251,21 @@ to replace any existing vector row for that message.
 | `valid_from`, `valid_to` | Optional ISO date/time boundaries explicitly supplied by the user. |
 | `status` | `current` or `historical`; current retrieval excludes historical versions. |
 
-The upsert matches normalized type/key. Equivalent values update the current
-record without adding a duplicate. A changed value moves the prior current row
-to historical status and inserts a new current row. `get_history(type, key)`
-returns both current and historical versions. The migration leaves existing
-values intact, gives them the legacy importance default, and leaves confidence,
-source message, and validity dates unknown.
+The upsert matches normalized type/key. Equivalent values update a current
+record without adding a duplicate; legacy same-value copies are retained as
+historical rows and linked with `duplicate_of`. A changed value moves prior
+current rows to historical status, links them to the new row as
+`superseded_by`, and inserts a new current version. An explicit new
+`valid_from` closes the prior open interval immediately before that boundary.
+`get_history(type, key)` returns all versions. Migration preserves old values
+and gives legacy records unknown confidence, source, and validity dates.
+
+### `structured_memory_relations`
+
+This table stores evidence-backed links between structured-memory rows:
+`duplicate_of`, `superseded_by`, and `resolved_to`. It preserves the source
+rows and is not a general entity graph. Related-memory suggestions are
+calculated at read time and do not create persisted facts.
 
 ### Indexes created at initialization
 
@@ -487,13 +500,17 @@ It validates confidence and importance as finite numbers from 0 to 1, validates
 the optional source message ID, and accepts validity dates only as ISO date/time
 strings. Relative dates are not guessed by the extractor.
 
-The store upserts by normalized type/key. A normalized duplicate value updates
-the current row and raises its confidence/importance only when new evidence is
-stronger. A different value marks prior current rows historical and inserts a
-new current version. This preserves the old value and its source link, but it
-does not establish which contradictory claim is objectively true. Confidence
-is an LLM estimate, not a calibrated probability. Current retrieval returns
-only current rows; `get_history(type, key)` exposes the full version sequence.
+The upsert matches normalized type/key. Equivalent values update a current
+record without adding a duplicate; any legacy same-value current copies are
+linked as duplicates and retained as historical rows. A changed value moves
+prior current rows to historical status, links them to the new row as
+`superseded_by`, and inserts the new current version. When the new version has
+an explicit `valid_from`, the prior open interval closes immediately before
+that boundary. Without an explicit new start, the old end remains unknown.
+This does not decide which contradictory claim is objectively true.
+Confidence is an LLM estimate, not a calibrated probability. Current
+retrieval returns only current rows; `get_history(type, key)` exposes the
+full version sequence.
 
 Retrieval is exact-key and keyword based rather than embedding-based:
 
@@ -521,6 +538,42 @@ response-language preferences and durable health notes without inferring
 diagnoses or treating one-time symptoms as lasting facts. This is a prompt
 instruction to the extractor, not a guarantee that every candidate will be
 recognized.
+
+### Phase 5: consolidation, conflicts, and relationships
+
+`StructuredMemoryService.consolidate(memory_keys=None)` runs a transactional,
+bounded duplicate pass. It groups current records only when normalized type,
+key, and value match. The canonical row is selected from confidence,
+importance, source presence, and ID. Confidence and importance on that row are
+raised to the strongest known values. Other rows are marked historical and
+linked with `duplicate_of`; no source row or source-message field is deleted.
+The pass reports differing current values as unresolved conflicts instead of
+choosing between them.
+
+`resolve_conflict(type, key, memory_id)` is the explicit adjudication API. It
+marks the chosen record current, keeps other versions historical, and records
+`resolved_to` links. Automatic extraction does not call this API.
+
+`find_related(memory_id)` returns suggestions when records share at least two
+informative terms or have the same type/key with different values. Suggestions
+include the shared terms or `same_key_conflict` reason; they are not persisted
+as factual relationships. The relationship table stores evidence-backed
+duplicate, superseding, and user-selected resolution links. A broader entity
+graph is not justified by the current key/value records and extraction data.
+
+The maintenance worker runs separately from foreground responses and the LLM
+request lock. After extraction, it queues consolidation for affected type/key
+pairs. `BackgroundMemoryWorker.submit_maintenance()` can queue a full bounded
+pass or a targeted pass. The maintenance queue is bounded; when full, an
+automatic targeted pass is logged and skipped while records remain available
+for a later pass. Worker failures surface through `wait_until_idle()` and
+`close()`.
+
+When ordinary retrieval finds multiple distinct current values for the same
+structured type/key, it includes each one and marks them `CONFLICT`. The
+response prompt directs VESPER to describe the disagreement and ask which value
+is correct. Historical and explicit `as of` retrieval still select one
+time-appropriate version.
 
 ## 10. Building memory context for the LLM
 
@@ -856,6 +909,14 @@ measure retrieval.
   undated/out-of-range records, and expired/future records do not look current.
 - A query with overlapping distinctive words retrieves it through lexical
   fallback after vector search is forced to return no results.
+- Duplicate structured rows consolidate into a linked canonical record while
+  preserving all original rows and source IDs.
+- Different values remain conflicts until an explicit selection; superseding
+  and temporal boundary links preserve the prior version.
+- Related-memory suggestions identify shared evidence without asserting or
+  persisting an unsupported entity edge.
+- Extraction schedules targeted maintenance, and worker idle/shutdown waits
+  include the maintenance queue.
 - Simulated embedding/vector failure uses fallback and logs the failure.
 - A broad-history query returns recent records in chronological order.
 - A date-range query respects start-inclusive/end-exclusive UTC boundaries.
@@ -898,6 +959,24 @@ never received.
 
 ## 18. Source files
 
+Experience trace records distinguish response generation from task completion.
+`response_status=generated` only means VESPER emitted response text;
+`task_outcome=unknown` remains the default unless a trusted source explicitly
+verifies success, failure, or partial completion. Learning systems must not
+treat generated responses or unknown outcomes as successful task labels. See
+[`EXPERIENCE_ENGINE.md`](EXPERIENCE_ENGINE.md) for schema, migration, and
+evidence requirements.
+
+The evolving user model reuses structured memories and stores source-linked
+evidence rows in the same SQLite database. Repeated observations require
+distinct conversation sessions; replaying a source message does not increase
+confidence. Deterministic candidate rules cover repeated communication
+preferences, goals, projects, and habits. Candidate inferences retain
+supporting/contradictory evidence and review status, and never become
+structured facts automatically. Missing/low-confidence or unattributed
+records remain uncertain; historical/expired records remain outdated. See
+[`USER_MODEL.md`](USER_MODEL.md).
+
 Start with these files when changing memory behavior:
 
 1. `app/memory/service.py` — public API, retrieval coordination, context and
@@ -918,6 +997,9 @@ Start with these files when changing memory behavior:
 10. `app/memory/time_parser.py` — supported relative date queries.
 11. `app/core/behavior.py`, `identity.py`, and `assistant.py` — persona,
     language, memory-grounding rules, and handoff to the LLM.
+
+12. `scripts/evaluate_memory.py` and `tests/fixtures/memory_evaluation.json` —
+    deterministic quality metrics and the fixed evaluation dataset.
 
 When a document and the current code disagree, follow the code and update this
 guide as part of the change.

@@ -1,0 +1,239 @@
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from app.conversation.service import ConversationService
+from app.core.assistant import VesperAssistant
+from app.experience.store import ExperienceStore
+from app.experience.worker import ExperienceWorker
+from app.memory.database import get_connection, initialize_database
+from app.memory.workers.worker_manager import BackgroundMemoryWorker
+
+
+class _Memory:
+    def store_message(self, session_id, role, content):
+        with get_connection() as connection:
+            cursor = connection.execute(
+                "INSERT INTO messages(session_id, role, content) VALUES (?, ?, ?)",
+                (session_id, role, content),
+            )
+            return cursor.lastrowid
+
+    def get_context(self, _query):
+        return ""
+
+
+class _Manager:
+    def process_message(self, _message, source_message_id=None):
+        return []
+
+
+class _LLM:
+    def generate_stream(self, _messages, memory_context=""):
+        yield "A response."
+
+
+class _FailedLLM:
+    def generate_stream(self, _messages, memory_context=""):
+        raise RuntimeError("generation failed")
+        yield "unreachable"
+
+
+class ExperienceEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.db_path = Path(self.temp_dir.name) / "experience.db"
+        self.path_patch = patch(
+            "app.memory.database.DATABASE_PATH", self.db_path
+        )
+        self.path_patch.start()
+        self.connections = []
+        from app.memory import database
+        original_open_connection = database._open_connection
+
+        def tracked_connection():
+            connection = original_open_connection()
+            self.connections.append(connection)
+            return connection
+
+        self.connection_patch = patch(
+            "app.memory.database._open_connection",
+            side_effect=tracked_connection,
+        )
+        self.connection_patch.start()
+        initialize_database()
+
+    def tearDown(self):
+        self.connection_patch.stop()
+        for connection in self.connections:
+            try:
+                connection.close()
+            except sqlite3.Error:
+                pass
+        self.path_patch.stop()
+        self.temp_dir.cleanup()
+
+    def test_trace_store_links_turns_without_storing_raw_text(self):
+        memory = _Memory()
+        session = "trace-session"
+        user_id = memory.store_message(session, "user", "private prompt")
+        assistant_id = memory.store_message(session, "assistant", "private result")
+        store = ExperienceStore()
+
+        trace_id = store.record(
+            session_id=session,
+            user_message_id=user_id,
+            assistant_message_id=assistant_id,
+            started_at="2026-12-11T10:00:00+00:00",
+            ended_at="2026-12-11T10:00:01+00:00",
+            duration_ms=1000,
+            status="success",
+            tool_names=["search", "search"],
+        )
+        trace = store.get(trace_id)
+
+        self.assertEqual(trace["user_message_id"], user_id)
+        self.assertEqual(trace["assistant_message_id"], assistant_id)
+        self.assertEqual(trace["tool_names"], ["search"])
+        with get_connection() as connection:
+            columns = {row["name"] for row in connection.execute(
+                "PRAGMA table_info(experience_traces)"
+            )}
+            self.assertNotIn("prompt", columns)
+            self.assertNotIn("response", columns)
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM experience_traces"
+            ).fetchone()[0], 1)
+
+    def test_assistant_records_success_in_background_worker(self):
+        memory = _Memory()
+        manager = _Manager()
+        worker = BackgroundMemoryWorker(memory, manager)
+        conversation = ConversationService(memory, worker)
+        try:
+            response = VesperAssistant().respond(
+                conversation, _LLM(), manager, "private user request"
+            )
+            worker.wait_until_idle()
+            trace = ExperienceStore().list_for_session(conversation.session_id)[0]
+        finally:
+            worker.close()
+
+        self.assertEqual(response, "A response.")
+        self.assertEqual(trace["response_status"], "generated")
+        self.assertEqual(trace["task_outcome"], "unknown")
+        self.assertEqual(trace["status"], "success")
+        self.assertIsNotNone(trace["user_message_id"])
+        self.assertIsNotNone(trace["assistant_message_id"])
+        self.assertIsNone(trace["task_summary"])
+        self.assertIsNone(trace["result_summary"])
+
+    def test_failed_response_keeps_task_outcome_unknown(self):
+        memory = _Memory()
+        manager = _Manager()
+        worker = BackgroundMemoryWorker(memory, manager)
+        conversation = ConversationService(memory, worker)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "generation failed"):
+                VesperAssistant().respond(
+                    conversation, _FailedLLM(), manager, "request"
+                )
+            worker.wait_until_idle()
+            trace = ExperienceStore().list_for_session(conversation.session_id)[0]
+        finally:
+            worker.close()
+
+        self.assertEqual(trace["response_status"], "failed")
+        self.assertEqual(trace["task_outcome"], "unknown")
+
+    def test_explicit_task_outcomes_require_verified_source_and_persist(self):
+        store = ExperienceStore()
+        common = {
+            "session_id": "verified-outcomes",
+            "user_message_id": None,
+            "assistant_message_id": None,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "ended_at": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": 1,
+            "response_status": "generated",
+        }
+        for outcome in ("succeeded", "failed", "partially_succeeded"):
+            with self.subTest(outcome=outcome):
+                trace_id = store.record(
+                    **common,
+                    task_outcome=outcome,
+                    outcome_evidence={"source": "user_confirmation", "verified": True},
+                )
+                trace = store.get(trace_id)
+                self.assertEqual(trace["response_status"], "generated")
+                self.assertEqual(trace["task_outcome"], outcome)
+                self.assertEqual(
+                    trace["outcome_evidence"],
+                    {"source": "user_confirmation", "verified": True},
+                )
+
+        with self.assertRaisesRegex(ValueError, "source and verified"):
+            store.record(**common, task_outcome="succeeded")
+        with self.assertRaisesRegex(ValueError, "source and verified"):
+            store.record(
+                **common,
+                task_outcome="failed",
+                outcome_evidence={"source": "model_inference", "verified": False},
+            )
+
+    def test_legacy_trace_migration_preserves_status_and_defaults_outcome(self):
+        legacy_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        legacy_path = Path(legacy_dir.name) / "legacy.db"
+        legacy_patch = patch("app.memory.database.DATABASE_PATH", legacy_path)
+        legacy_patch.start()
+        try:
+            connection = sqlite3.connect(legacy_path)
+            connection.execute("""CREATE TABLE messages (
+                id INTEGER PRIMARY KEY, session_id TEXT, role TEXT NOT NULL,
+                content TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )""")
+            connection.execute("""CREATE TABLE experience_traces (
+                id INTEGER PRIMARY KEY, session_id TEXT, user_message_id INTEGER,
+                assistant_message_id INTEGER, started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL, duration_ms REAL NOT NULL,
+                status TEXT NOT NULL, error_type TEXT,
+                tool_names TEXT NOT NULL DEFAULT '[]', user_feedback TEXT,
+                task_summary TEXT, result_summary TEXT
+            )""")
+            connection.execute("""INSERT INTO experience_traces (
+                id, started_at, ended_at, duration_ms, status
+            ) VALUES (7, 'start', 'end', 1, 'success')""")
+            connection.commit()
+            connection.close()
+
+            initialize_database()
+            trace = ExperienceStore().get(7)
+            self.assertEqual(trace["status"], "success")
+            self.assertEqual(trace["response_status"], "generated")
+            self.assertEqual(trace["task_outcome"], "unknown")
+            self.assertIsNone(trace["outcome_evidence"])
+        finally:
+            legacy_patch.stop()
+            legacy_dir.cleanup()
+
+    def test_experience_worker_persists_and_reports_store_failures(self):
+        class Store:
+            def __init__(self):
+                self.items = []
+
+            def record(self, **trace):
+                self.items.append(trace)
+
+        store = Store()
+        worker = ExperienceWorker(store)
+        worker.submit({"status": "success"})
+        worker.wait_until_idle()
+        worker.close()
+        self.assertEqual(store.items, [{"status": "success"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

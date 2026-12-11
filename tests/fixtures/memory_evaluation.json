@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "description": "Deterministic regression cases for memory extraction, retrieval, context, persistence, conflict handling, and the assistant response path.",
+  "extraction_cases": [
+    {
+      "text": "I prefer concise technical answers.",
+      "expected": [
+        {"type": "preference", "key": "response_style", "value": "Prefers concise technical answers."}
+      ],
+      "prediction": [
+        {"type": "preference", "key": "response_style", "value": "Prefers concise technical answers.", "confidence": 0.98, "importance": 0.8, "valid_from": null, "valid_to": null}
+      ]
+    },
+    {
+      "text": "I had tea this morning.",
+      "expected": [],
+      "prediction": []
+    },
+    {
+      "text": "My app runs on a local Windows PC and uses SQLite.",
+      "expected": [
+        {"type": "project", "key": "deployment_target", "value": "Runs on a local Windows PC."},
+        {"type": "project", "key": "project_database", "value": "Uses SQLite."}
+      ],
+      "prediction": [
+        {"type": "project", "key": "deployment_target", "value": "Runs on a local Windows PC.", "confidence": 0.95, "importance": 0.8, "valid_from": null, "valid_to": null},
+        {"type": "project", "key": "project_database", "value": "Uses PostgreSQL.", "confidence": 0.95, "importance": 0.8, "valid_from": null, "valid_to": null},
+        {"type": "fact", "key": "preferred_database", "value": "Prefers SQLite.", "confidence": 0.7, "importance": 0.5, "valid_from": null, "valid_to": null}
+      ]
+    }
+  ],
+  "memory_cases": [
+    {
+      "id": "exact_fact",
+      "category": "exact_fact",
+      "question": "Where is my telescope case stored?",
+      "structured_sequence": [
+        {"type": "fact", "key": "telescope_case_location", "value": "Blue cabinet"}
+      ],
+      "expected_evidence": [
+        {"source": "structured", "type": "fact", "key": "telescope_case_location", "value": "Blue cabinet"}
+      ],
+      "expected_response_contains": ["Blue cabinet"]
+    },
+    {
+      "id": "preference",
+      "category": "preference",
+      "question": "What is my preferred response style?",
+      "structured_sequence": [
+        {"type": "preference", "key": "response_style", "value": "Concise technical explanations"}
+      ],
+      "expected_evidence": [
+        {"source": "structured", "type": "preference", "key": "response_style", "value": "Concise technical explanations"}
+      ],
+      "expected_response_contains": ["Concise technical explanations"]
+    },
+    {
+      "id": "historical_fact",
+      "category": "historical",
+      "question": "Which text editor did I use before?",
+      "structured_sequence": [
+        {"type": "preference", "key": "editor_choice", "value": "Vim", "valid_from": "2021-01-01"},
+        {"type": "preference", "key": "editor_choice", "value": "VS Code", "valid_from": "2024-01-01"}
+      ],
+      "expected_evidence": [
+        {"source": "structured", "type": "preference", "key": "editor_choice", "value": "Vim", "historical": true}
+      ],
+      "temporal_forbidden": ["VS Code"],
+      "expected_response_contains": ["Vim"]
+    },
+    {
+      "id": "multi_turn_reference",
+      "category": "multi_turn",
+      "question": "Where did I put the field notebook?",
+      "messages": [
+        {"role": "user", "content": "I left the field notebook in the cedar drawer."},
+        {"role": "assistant", "content": "Understood; I noted the location."}
+      ],
+      "expected_evidence": [
+        {"source": "episodic", "contains": "I left the field notebook in the cedar drawer."}
+      ],
+      "expected_response_contains": ["cedar drawer"]
+    },
+    {
+      "id": "updated_fact",
+      "category": "updated_fact",
+      "question": "Which database does my project use now?",
+      "structured_sequence": [
+        {"type": "project", "key": "project_database", "value": "My project uses MySQL", "valid_from": "2022-01-01"},
+        {"type": "project", "key": "project_database", "value": "My project uses PostgreSQL", "valid_from": "2025-05-01"}
+      ],
+      "expected_evidence": [
+        {"source": "structured", "type": "project", "key": "project_database", "value": "My project uses PostgreSQL"}
+      ],
+      "temporal_forbidden": ["MySQL"],
+      "expected_response_contains": ["PostgreSQL"]
+    },
+    {
+      "id": "contradictory_facts",
+      "category": "contradiction",
+      "question": "Which deployment region did I choose?",
+      "direct_current": [
+        {"type": "project", "key": "deployment_region", "value": "North region"},
+        {"type": "project", "key": "deployment_region", "value": "South region"}
+      ],
+      "expected_evidence": [
+        {"source": "structured", "type": "project", "key": "deployment_region", "value": "North region"},
+        {"source": "structured", "type": "project", "key": "deployment_region", "value": "South region"}
+      ],
+      "requires_conflict_marker": true,
+      "expected_response_contains": ["North region", "South region", "conflicting"]
+    },
+    {
+      "id": "unknown_information",
+      "category": "unknown",
+      "question": "Which trumpet brand did I buy?",
+      "structured_sequence": [
+        {"type": "preference", "key": "response_style", "value": "Concise technical explanations"}
+      ],
+      "expected_evidence": [],
+      "expected_response_contains": ["no matching note"]
+    }
+  ]
+}
