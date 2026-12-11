@@ -2,6 +2,10 @@ from app.memory.structured_store import (
     upsert_structured_memory,
     load_structured_memories,
     load_structured_memory_history,
+    load_structured_memory_relations,
+    consolidate_structured_memories,
+    find_related_structured_memories,
+    resolve_structured_memory_conflict,
     update_structured_memory,
     delete_structured_memory,
     find_structured_memory,
@@ -99,6 +103,22 @@ class StructuredMemoryService:
 
     def get_history(self, memory_type: str, key: str):
         return load_structured_memory_history(memory_type, key)
+
+    def consolidate(self, memory_keys=None):
+        return consolidate_structured_memories(memory_keys=memory_keys)
+
+    def find_related(self, memory_id: int, limit: int = 10):
+        return find_related_structured_memories(memory_id, limit=limit)
+
+    def get_relations(self, memory_id: int):
+        return load_structured_memory_relations(memory_id)
+
+    def resolve_conflict(self, memory_type: str, key: str, memory_id: int):
+        return resolve_structured_memory_conflict(
+            memory_type,
+            key,
+            memory_id,
+        )
 
     def get(
         self,

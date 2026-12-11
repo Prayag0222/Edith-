@@ -6,13 +6,14 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
     "messages",
     "memory_vectors",
     "structured_memories",
+    "structured_memory_relations",
 }
 _REQUIRED_INDEXES = {
     "idx_memory_vectors_message_id",
@@ -21,6 +22,7 @@ _REQUIRED_INDEXES = {
     "idx_messages_session_id_id",
     "idx_structured_memories_type_key",
     "idx_structured_memories_normalized_type_key",
+    "idx_structured_relations_target",
 }
 
 
@@ -123,6 +125,30 @@ def _initialize_schema(connection):
                     valid_to TEXT,
                     status TEXT NOT NULL DEFAULT 'current'
                 )
+            """)
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS structured_memory_relations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_memory_id INTEGER NOT NULL,
+                    target_memory_id INTEGER NOT NULL,
+                    relation_type TEXT NOT NULL CHECK (
+                        relation_type IN (
+                            'duplicate_of', 'superseded_by', 'resolved_to'
+                        )
+                    ),
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (source_memory_id)
+                        REFERENCES structured_memories(id) ON DELETE CASCADE,
+                    FOREIGN KEY (target_memory_id)
+                        REFERENCES structured_memories(id) ON DELETE CASCADE,
+                    CHECK (source_memory_id != target_memory_id),
+                    UNIQUE (source_memory_id, target_memory_id, relation_type)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_structured_relations_target
+                ON structured_memory_relations(target_memory_id, relation_type)
             """)
 
             structured_columns = {

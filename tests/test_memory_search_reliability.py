@@ -244,7 +244,7 @@ class MemoryDurabilityTests(unittest.TestCase):
         try:
             self.assertEqual(
                 connection.execute("PRAGMA user_version").fetchone()[0],
-                3,
+                4,
             )
         finally:
             connection.close()

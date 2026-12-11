@@ -129,6 +129,16 @@ class MemoryPipelineTests(unittest.TestCase):
                 status TEXT NOT NULL DEFAULT 'current'
             )"""
         )
+        anchor.execute(
+            """CREATE TABLE structured_memory_relations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_memory_id INTEGER NOT NULL,
+                target_memory_id INTEGER NOT NULL,
+                relation_type TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (source_memory_id, target_memory_id, relation_type)
+            )"""
+        )
         anchor.commit()
 
         def connection():
