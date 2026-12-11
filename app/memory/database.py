@@ -6,7 +6,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -20,6 +20,13 @@ _REQUIRED_TABLES = {
     "user_model_inference_evidence",
     "learning_candidates",
     "learning_candidate_evidence",
+    "knowledge_sources",
+    "knowledge_chunks",
+    "knowledge_entities",
+    "knowledge_entity_evidence",
+    "knowledge_claims",
+    "knowledge_claim_evidence",
+    "knowledge_memory_links",
 }
 _REQUIRED_INDEXES = {
     "idx_memory_vectors_message_id",
@@ -33,6 +40,10 @@ _REQUIRED_INDEXES = {
     "idx_user_model_inferences_status",
     "idx_user_model_inference_evidence",
     "idx_learning_candidate_evidence_trace",
+    "idx_knowledge_chunks_source",
+    "idx_knowledge_claims_subject_predicate",
+    "idx_knowledge_claim_evidence_claim",
+    "idx_knowledge_memory_links_memory",
 }
 
 
@@ -341,6 +352,168 @@ def _initialize_schema(connection):
                 CREATE INDEX IF NOT EXISTS idx_learning_candidate_evidence_trace
                 ON learning_candidate_evidence(trace_id)
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_uri TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'document',
+                    publisher TEXT,
+                    published_at TEXT,
+                    retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    content_hash TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'current' CHECK (
+                        status IN ('current', 'superseded')
+                    ),
+                    supersedes_source_id INTEGER REFERENCES knowledge_sources(id)
+                        ON DELETE SET NULL,
+                    UNIQUE (source_uri, content_hash)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL REFERENCES knowledge_sources(id)
+                        ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL,
+                    locator TEXT,
+                    content TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    UNIQUE (source_id, ordinal)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_entities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    normalized_name TEXT NOT NULL UNIQUE,
+                    entity_type TEXT NOT NULL DEFAULT 'concept' CHECK (
+                        entity_type IN (
+                            'concept', 'person', 'organization', 'project',
+                            'product', 'topic', 'place', 'other'
+                        )
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_entity_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entity_id INTEGER NOT NULL REFERENCES knowledge_entities(id)
+                        ON DELETE CASCADE,
+                    source_id INTEGER NOT NULL REFERENCES knowledge_sources(id)
+                        ON DELETE CASCADE,
+                    chunk_id INTEGER REFERENCES knowledge_chunks(id)
+                        ON DELETE SET NULL,
+                    locator TEXT,
+                    UNIQUE (entity_id, source_id, locator)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_claims (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subject_entity_id INTEGER NOT NULL REFERENCES knowledge_entities(id),
+                    predicate TEXT NOT NULL,
+                    normalized_predicate TEXT NOT NULL,
+                    object_value TEXT NOT NULL,
+                    normalized_object_value TEXT NOT NULL,
+                    object_entity_id INTEGER REFERENCES knowledge_entities(id),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (
+                        subject_entity_id, normalized_predicate,
+                        normalized_object_value
+                    )
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_claim_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    claim_id INTEGER NOT NULL REFERENCES knowledge_claims(id)
+                        ON DELETE CASCADE,
+                    source_id INTEGER NOT NULL REFERENCES knowledge_sources(id)
+                        ON DELETE CASCADE,
+                    chunk_id INTEGER REFERENCES knowledge_chunks(id)
+                        ON DELETE SET NULL,
+                    locator TEXT,
+                    UNIQUE (claim_id, source_id, locator)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_memory_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL REFERENCES knowledge_sources(id)
+                        ON DELETE CASCADE,
+                    memory_id INTEGER NOT NULL REFERENCES structured_memories(id)
+                        ON DELETE CASCADE,
+                    chunk_id INTEGER NOT NULL REFERENCES knowledge_chunks(id)
+                        ON DELETE CASCADE,
+                    relation_type TEXT NOT NULL CHECK (
+                        relation_type IN ('context', 'supports', 'contradicts')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (source_id, memory_id, chunk_id, relation_type)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_source
+                ON knowledge_chunks(source_id, ordinal)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_knowledge_claims_subject_predicate
+                ON knowledge_claims(subject_entity_id, normalized_predicate)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_knowledge_claim_evidence_claim
+                ON knowledge_claim_evidence(claim_id, source_id)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_knowledge_memory_links_memory
+                ON knowledge_memory_links(memory_id, source_id)
+            """)
+            # FTS5 is optional, matching the existing message-search fallback.
+            fts_exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'knowledge_chunk_fts'"
+            ).fetchone() is not None
+            try:
+                connection.execute("""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunk_fts
+                    USING fts5(content, content='knowledge_chunks',
+                              content_rowid='id', tokenize='unicode61')
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS knowledge_chunks_fts_insert
+                    AFTER INSERT ON knowledge_chunks BEGIN
+                        INSERT INTO knowledge_chunk_fts(rowid, content)
+                        VALUES (new.id, new.content);
+                    END
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS knowledge_chunks_fts_delete
+                    AFTER DELETE ON knowledge_chunks BEGIN
+                        INSERT INTO knowledge_chunk_fts(
+                            knowledge_chunk_fts, rowid, content
+                        ) VALUES ('delete', old.id, old.content);
+                    END
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS knowledge_chunks_fts_update
+                    AFTER UPDATE OF content ON knowledge_chunks BEGIN
+                        INSERT INTO knowledge_chunk_fts(
+                            knowledge_chunk_fts, rowid, content
+                        ) VALUES ('delete', old.id, old.content);
+                        INSERT INTO knowledge_chunk_fts(rowid, content)
+                        VALUES (new.id, new.content);
+                    END
+                """)
+                if not fts_exists:
+                    connection.execute(
+                        "INSERT INTO knowledge_chunk_fts(knowledge_chunk_fts) "
+                        "VALUES ('rebuild')"
+                    )
+            except sqlite3.OperationalError as error:
+                if "fts5" not in str(error).casefold():
+                    raise
 
             structured_columns = {
                 row["name"]

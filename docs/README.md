@@ -18,6 +18,9 @@ a document and the checked-out code differ.
   Conversation and structured memory, semantic/lexical/recent retrieval,
   SQLite persistence and scaling safeguards, memory-grounded responses,
   persona and language behavior, and a practical debugging guide.
+- [Knowledge Engine](./KNOWLEDGE_ENGINE.md)
+  Read-only provenance links between structured memories, stored relations,
+  source messages, and experience traces.
 - [Native OpenWakeWord System Guide](./WAKE_WORD_SYSTEM.md)
   Offline wake-word architecture, audio framing, model configuration, tuning,
   standalone testing, and troubleshooting.

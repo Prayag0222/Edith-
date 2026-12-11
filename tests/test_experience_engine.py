@@ -10,7 +10,7 @@ from app.core.assistant import VesperAssistant
 from app.experience.store import ExperienceStore
 from app.experience.worker import ExperienceWorker
 from app.experience.learning import LearningEngine
-from app.memory.database import get_connection, initialize_database
+from app.memory.database import SCHEMA_VERSION, get_connection, initialize_database
 from app.memory.workers.worker_manager import BackgroundMemoryWorker
 
 
@@ -218,7 +218,8 @@ class ExperienceEngineTests(unittest.TestCase):
             self.assertIsNone(trace["outcome_evidence"])
             with get_connection() as connection:
                 self.assertEqual(
-                    connection.execute("PRAGMA user_version").fetchone()[0], 8
+                    connection.execute("PRAGMA user_version").fetchone()[0],
+                    SCHEMA_VERSION,
                 )
                 tables = {
                     row["name"] for row in connection.execute(

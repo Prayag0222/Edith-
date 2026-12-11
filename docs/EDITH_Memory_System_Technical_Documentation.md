@@ -134,8 +134,8 @@ in the limitations section.
   - Opens short-lived connections with a 5-second SQLite timeout, foreign
     keys enabled, a 5-second busy timeout, and `synchronous=NORMAL`.
   - Enables WAL (write-ahead logging) for connections and initializes the
-    version 8 schema, required indexes, an optional FTS5 index, experience
-    learning candidate tables, and structured
+    version 9 schema, required indexes, optional FTS5 indexes, experience
+    learning tables, external knowledge tables, and structured
     memory relationship records
     transactionally. Existing messages are backfilled into FTS5 on creation.
   - `initialize_database()` creates tables and indexes if they do not exist.
@@ -982,6 +982,12 @@ The Learning Engine is documented in
 [`LEARNING_ENGINE.md`](LEARNING_ENGINE.md). Its first deterministic analysis
 rule uses only explicitly verified experience outcomes and recorded tool sets
 to create reviewable candidates. It does not change assistant behavior.
+
+The Knowledge Engine acquisition and retrieval API is documented in
+[`KNOWLEDGE_ENGINE.md`](KNOWLEDGE_ENGINE.md). It joins structured-memory
+evidence, existing memory relations, external document claims and sources,
+and experience traces. External knowledge remains separate from personal
+memories; only explicit, chunk-cited links connect them.
 
 Start with these files when changing memory behavior:
 
