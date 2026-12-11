@@ -19,8 +19,11 @@ a document and the checked-out code differ.
   SQLite persistence and scaling safeguards, memory-grounded responses,
   persona and language behavior, and a practical debugging guide.
 - [Knowledge Engine](./KNOWLEDGE_ENGINE.md)
-  Read-only provenance links between structured memories, stored relations,
-  source messages, and experience traces.
+  External document ingestion, source-backed claims, provenance-aware
+  retrieval, and explicit connections to personal memories and experiences.
+- [Adaptive Reasoning](./ADAPTIVE_REASONING.md)
+  Versioned and offline-evaluated retrieval experiments with explicit review
+  and no production activation.
 - [Native OpenWakeWord System Guide](./WAKE_WORD_SYSTEM.md)
   Offline wake-word architecture, audio framing, model configuration, tuning,
   standalone testing, and troubleshooting.

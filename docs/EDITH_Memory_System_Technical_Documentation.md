@@ -134,9 +134,9 @@ in the limitations section.
   - Opens short-lived connections with a 5-second SQLite timeout, foreign
     keys enabled, a 5-second busy timeout, and `synchronous=NORMAL`.
   - Enables WAL (write-ahead logging) for connections and initializes the
-    version 9 schema, required indexes, optional FTS5 indexes, experience
-    learning tables, external knowledge tables, and structured
-    memory relationship records
+    version 10 schema, required indexes, optional FTS5 indexes, experience
+    learning, external knowledge, and strategy evaluation tables, plus
+    structured memory relationships
     transactionally. Existing messages are backfilled into FTS5 on creation.
   - `initialize_database()` creates tables and indexes if they do not exist.
     Application startup must call it before memory operations. A store method
@@ -988,6 +988,10 @@ The Knowledge Engine acquisition and retrieval API is documented in
 evidence, existing memory relations, external document claims and sources,
 and experience traces. External knowledge remains separate from personal
 memories; only explicit, chunk-cited links connect them.
+
+Versioned retrieval experiments are documented in
+[`ADAPTIVE_REASONING.md`](ADAPTIVE_REASONING.md). Evaluated or approved
+profiles are not applied to production retrieval.
 
 Start with these files when changing memory behavior:
 

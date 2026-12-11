@@ -6,7 +6,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -27,6 +27,8 @@ _REQUIRED_TABLES = {
     "knowledge_claims",
     "knowledge_claim_evidence",
     "knowledge_memory_links",
+    "reasoning_strategy_versions",
+    "strategy_evaluations",
 }
 _REQUIRED_INDEXES = {
     "idx_memory_vectors_message_id",
@@ -44,6 +46,7 @@ _REQUIRED_INDEXES = {
     "idx_knowledge_claims_subject_predicate",
     "idx_knowledge_claim_evidence_claim",
     "idx_knowledge_memory_links_memory",
+    "idx_strategy_evaluations_strategy",
 }
 
 
@@ -470,6 +473,49 @@ def _initialize_schema(connection):
             connection.execute("""
                 CREATE INDEX IF NOT EXISTS idx_knowledge_memory_links_memory
                 ON knowledge_memory_links(memory_id, source_id)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS reasoning_strategy_versions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    strategy_type TEXT NOT NULL CHECK (
+                        strategy_type IN ('memory_retrieval')
+                    ),
+                    version INTEGER NOT NULL CHECK (version > 0),
+                    config_json TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'draft' CHECK (
+                        status IN ('draft', 'evaluated', 'approved', 'rejected')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (name, version),
+                    UNIQUE (name, config_hash)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS strategy_evaluations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    strategy_version_id INTEGER NOT NULL
+                        REFERENCES reasoning_strategy_versions(id)
+                        ON DELETE CASCADE,
+                    baseline_config_json TEXT NOT NULL,
+                    evaluator_version TEXT NOT NULL,
+                    dataset_name TEXT NOT NULL,
+                    dataset_version INTEGER NOT NULL,
+                    dataset_hash TEXT NOT NULL,
+                    metrics_json TEXT NOT NULL,
+                    passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (
+                        strategy_version_id, evaluator_version,
+                        dataset_name, dataset_version, dataset_hash
+                    )
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_strategy_evaluations_strategy
+                ON strategy_evaluations(strategy_version_id, created_at)
             """)
             # FTS5 is optional, matching the existing message-search fallback.
             fts_exists = connection.execute(

@@ -279,7 +279,14 @@ class KnowledgeEngineTests(unittest.TestCase):
 
         initialize_database()
         with get_connection() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            tables = {
+                row["name"] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            self.assertIn("reasoning_strategy_versions", tables)
+            self.assertIn("strategy_evaluations", tables)
             self.assertEqual(
                 connection.execute(
                     "SELECT value FROM structured_memories WHERE id = ?",
