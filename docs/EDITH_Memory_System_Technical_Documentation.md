@@ -959,6 +959,14 @@ never received.
 
 ## 18. Source files
 
+Experience trace records distinguish response generation from task completion.
+`response_status=generated` only means VESPER emitted response text;
+`task_outcome=unknown` remains the default unless a trusted source explicitly
+verifies success, failure, or partial completion. Learning systems must not
+treat generated responses or unknown outcomes as successful task labels. See
+[`EXPERIENCE_ENGINE.md`](EXPERIENCE_ENGINE.md) for schema, migration, and
+evidence requirements.
+
 Start with these files when changing memory behavior:
 
 1. `app/memory/service.py` — public API, retrieval coordination, context and

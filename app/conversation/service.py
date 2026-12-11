@@ -45,19 +45,24 @@ class ConversationService:
         })
 
         if self.background_worker is None:
-            self.memory_service.store_message(
+            message_id = self.memory_service.store_message(
                 self.session_id,
                 "assistant",
                 content,
             )
         else:
-            self.background_worker.submit_message(
+            receipt = self.background_worker.submit_message(
                 self.session_id,
                 "assistant",
                 content,
             )
 
         self._trim_messages()
+        return message_id if self.background_worker is None else receipt
+
+    def record_experience(self, trace):
+        if self.background_worker is not None:
+            self.background_worker.submit_experience(trace)
 
     def process_user_memory(
         self,

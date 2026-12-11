@@ -6,7 +6,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -14,6 +14,7 @@ _REQUIRED_TABLES = {
     "memory_vectors",
     "structured_memories",
     "structured_memory_relations",
+    "experience_traces",
 }
 _REQUIRED_INDEXES = {
     "idx_memory_vectors_message_id",
@@ -149,6 +150,82 @@ def _initialize_schema(connection):
             connection.execute("""
                 CREATE INDEX IF NOT EXISTS idx_structured_relations_target
                 ON structured_memory_relations(target_memory_id, relation_type)
+            """)
+
+            # Agent execution traces are separate from user memory. By default
+            # they retain operational metadata only; raw text capture is opt-in
+            # at the ExperienceStore API boundary.
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS experience_traces (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT,
+                    user_message_id INTEGER REFERENCES messages(id)
+                        ON DELETE SET NULL,
+                    assistant_message_id INTEGER REFERENCES messages(id)
+                        ON DELETE SET NULL,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT NOT NULL,
+                    duration_ms REAL NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN ('success', 'empty', 'error')
+                    ),
+                    response_status TEXT CHECK (
+                        response_status IN ('generated', 'failed')
+                    ),
+                    task_outcome TEXT NOT NULL DEFAULT 'unknown' CHECK (
+                        task_outcome IN (
+                            'unknown', 'succeeded', 'failed',
+                            'partially_succeeded'
+                        )
+                    ),
+                    outcome_evidence TEXT,
+                    error_type TEXT,
+                    tool_names TEXT NOT NULL DEFAULT '[]',
+                    user_feedback TEXT,
+                    task_summary TEXT,
+                    result_summary TEXT
+                )
+            """)
+            experience_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(experience_traces)"
+                )
+            }
+            experience_migrations = {
+                "response_status": (
+                    "TEXT CHECK (response_status IN ('generated', 'failed'))"
+                ),
+                "task_outcome": (
+                    "TEXT NOT NULL DEFAULT 'unknown' CHECK (task_outcome IN "
+                    "('unknown', 'succeeded', 'failed', 'partially_succeeded'))"
+                ),
+                "outcome_evidence": "TEXT",
+            }
+            for column, definition in experience_migrations.items():
+                if column not in experience_columns:
+                    connection.execute(
+                        "ALTER TABLE experience_traces "
+                        f"ADD COLUMN {column} {definition}"
+                    )
+            # Backfill only the observable response state from legacy status.
+            # An old empty stream has no reliable generated/failed result.
+            connection.execute("""
+                UPDATE experience_traces
+                SET response_status = CASE status
+                    WHEN 'success' THEN 'generated'
+                    WHEN 'error' THEN 'failed'
+                    ELSE NULL
+                END
+                WHERE response_status IS NULL AND status IN ('success', 'error')
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_experience_traces_session
+                ON experience_traces(session_id, id)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_experience_traces_started_at
+                ON experience_traces(started_at)
             """)
 
             structured_columns = {

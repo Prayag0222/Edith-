@@ -6,6 +6,8 @@ import time
 from app.memory.workers.persistence_worker import PersistenceWorker
 from app.memory.workers.extraction_worker import ExtractionWorker
 from app.memory.workers.maintenance_worker import MemoryMaintenanceWorker
+from app.experience.store import ExperienceStore
+from app.experience.worker import ExperienceWorker
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ class BackgroundMemoryWorker:
         self.persistence_errors = []
         self.extraction_errors = []
         self.maintenance_errors = []
+        self.experience_worker = ExperienceWorker(ExperienceStore())
 
         self._stop_signals_sent = False
 
@@ -236,6 +239,11 @@ class BackgroundMemoryWorker:
                     "Memory maintenance queue is full"
                 ) from error
 
+    def submit_experience(self, trace):
+        with self.submission_lock:
+            self._ensure_running()
+            self.experience_worker.submit(trace)
+
     # ================================================
     # WAIT OPERATIONS
     # ================================================
@@ -264,6 +272,7 @@ class BackgroundMemoryWorker:
         self.extraction_queue.join()
         if self.maintenance_worker is not None:
             self.maintenance_queue.join()
+        self.experience_worker.wait_until_idle()
 
         self._raise_errors(
             self.persistence_errors,
@@ -296,6 +305,8 @@ class BackgroundMemoryWorker:
                 self.maintenance_thread is not None
                 and self.maintenance_thread.is_alive()
             ),
+            "experience_pending": self.experience_worker.tasks.qsize(),
+            "experience_running": self.experience_worker.thread.is_alive(),
             "shutting_down": self.shutdown_event.is_set(),
         }
 
@@ -334,6 +345,8 @@ class BackgroundMemoryWorker:
         self.extraction_thread.join(timeout)
         if self.maintenance_thread is not None:
             self.maintenance_thread.join(timeout)
+
+        self.experience_worker.close(timeout)
 
         if self.persistence_thread.is_alive():
             raise TimeoutError(
