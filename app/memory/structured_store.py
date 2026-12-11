@@ -119,6 +119,46 @@ def _relation_exists(connection, source_id, target_id, relation_type):
     )
 
 
+def _record_memory_evidence(
+    connection,
+    memory_id,
+    source_message_id,
+    confidence,
+):
+    if source_message_id is None:
+        return False
+    source = connection.execute(
+        "SELECT role, created_at FROM messages WHERE id = ?",
+        (source_message_id,),
+    ).fetchone()
+    if source is None or source["role"] != "user":
+        return False
+    existing = connection.execute(
+        """SELECT 1 FROM structured_memory_evidence
+           WHERE memory_id = ? AND source_message_id = ?""",
+        (memory_id, source_message_id),
+    ).fetchone()
+    if existing is not None:
+        return False
+    count = connection.execute(
+        "SELECT COUNT(*) FROM structured_memory_evidence WHERE memory_id = ?",
+        (memory_id,),
+    ).fetchone()[0]
+    connection.execute(
+        """INSERT INTO structured_memory_evidence (
+            memory_id, source_message_id, evidence_kind, confidence, observed_at
+        ) VALUES (?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))""",
+        (
+            memory_id,
+            source_message_id,
+            "reaffirmation" if count else "explicit_statement",
+            confidence,
+            source["created_at"],
+        ),
+    )
+    return True
+
+
 def _row_to_dict(row: sqlite3.Row) -> dict:
     """Convert a guaranteed database row into a dictionary."""
 
@@ -322,6 +362,12 @@ def upsert_structured_memory(
                     memory_id,
                 ),
             )
+            _record_memory_evidence(
+                connection,
+                memory_id,
+                source_message_id,
+                confidence,
+            )
         else:
             if existing_rows:
                 for previous in existing_rows:
@@ -370,6 +416,12 @@ def upsert_structured_memory(
                 raise RuntimeError(
                     "Failed to save structured memory."
                 )
+            _record_memory_evidence(
+                connection,
+                memory_id,
+                source_message_id,
+                confidence,
+            )
             for previous in existing_rows:
                 _relation_exists(
                     connection,

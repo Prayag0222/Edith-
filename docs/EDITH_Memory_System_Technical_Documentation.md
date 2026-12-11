@@ -967,6 +967,16 @@ treat generated responses or unknown outcomes as successful task labels. See
 [`EXPERIENCE_ENGINE.md`](EXPERIENCE_ENGINE.md) for schema, migration, and
 evidence requirements.
 
+The evolving user model reuses structured memories and stores source-linked
+evidence rows in the same SQLite database. Repeated observations require
+distinct conversation sessions; replaying a source message does not increase
+confidence. Deterministic candidate rules cover repeated communication
+preferences, goals, projects, and habits. Candidate inferences retain
+supporting/contradictory evidence and review status, and never become
+structured facts automatically. Missing/low-confidence or unattributed
+records remain uncertain; historical/expired records remain outdated. See
+[`USER_MODEL.md`](USER_MODEL.md).
+
 Start with these files when changing memory behavior:
 
 1. `app/memory/service.py` — public API, retrieval coordination, context and

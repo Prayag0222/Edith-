@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from app.memory.database import get_connection
+from app.memory.database import SCHEMA_VERSION, get_connection
 from app.memory.message_store import load_message, save_message
 from app.memory.search import search_memory
 from app.memory.service import (
@@ -244,7 +244,7 @@ class MemoryDurabilityTests(unittest.TestCase):
         try:
             self.assertEqual(
                 connection.execute("PRAGMA user_version").fetchone()[0],
-                4,
+                SCHEMA_VERSION,
             )
         finally:
             connection.close()

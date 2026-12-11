@@ -54,8 +54,10 @@ training.
 SQLite table `experience_traces` is created additively by the existing schema
 initializer. Foreign keys to conversation messages use `ON DELETE SET NULL`,
 so removing a message does not delete its trace. Indexes support session and
-time ordering. Schema version 5 adds `response_status`, `task_outcome`, and
-`outcome_evidence` to existing trace tables with additive `ALTER TABLE` steps.
+time ordering. Schema version 5 added `response_status`, `task_outcome`, and
+`outcome_evidence` to existing trace tables with additive `ALTER TABLE` steps;
+schema version 6 added the user-model evidence and candidate-inference tables;
+schema version 7 distinguishes supporting from contradictory inference evidence.
 Legacy `status` values and rows remain intact. Existing `success` and `error`
 statuses backfill the observable response state; legacy `empty` rows retain a
 NULL response status because that value cannot be safely mapped. All migrated

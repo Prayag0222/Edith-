@@ -6,7 +6,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -15,6 +15,9 @@ _REQUIRED_TABLES = {
     "structured_memories",
     "structured_memory_relations",
     "experience_traces",
+    "structured_memory_evidence",
+    "user_model_inferences",
+    "user_model_inference_evidence",
 }
 _REQUIRED_INDEXES = {
     "idx_memory_vectors_message_id",
@@ -24,6 +27,9 @@ _REQUIRED_INDEXES = {
     "idx_structured_memories_type_key",
     "idx_structured_memories_normalized_type_key",
     "idx_structured_relations_target",
+    "idx_structured_evidence_memory",
+    "idx_user_model_inferences_status",
+    "idx_user_model_inference_evidence",
 }
 
 
@@ -152,6 +158,79 @@ def _initialize_schema(connection):
                 ON structured_memory_relations(target_memory_id, relation_type)
             """)
 
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS structured_memory_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memory_id INTEGER NOT NULL REFERENCES structured_memories(id)
+                        ON DELETE CASCADE,
+                    source_message_id INTEGER REFERENCES messages(id)
+                        ON DELETE SET NULL,
+                    evidence_kind TEXT NOT NULL DEFAULT 'explicit_statement'
+                        CHECK (evidence_kind IN (
+                            'explicit_statement', 'reaffirmation',
+                            'legacy_source'
+                        )),
+                    confidence REAL,
+                    observed_at TEXT NOT NULL,
+                    UNIQUE (memory_id, source_message_id)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_structured_evidence_memory
+                ON structured_memory_evidence(memory_id, observed_at, id)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS user_model_inferences (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dimension TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    confidence REAL NOT NULL CHECK (
+                        confidence >= 0.0 AND confidence <= 1.0
+                    ),
+                    status TEXT NOT NULL DEFAULT 'candidate' CHECK (
+                        status IN ('candidate', 'confirmed', 'rejected', 'historical')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_by_message_id INTEGER REFERENCES messages(id)
+                        ON DELETE SET NULL
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_user_model_inferences_status
+                ON user_model_inferences(status, dimension, key)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS user_model_inference_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    inference_id INTEGER NOT NULL REFERENCES user_model_inferences(id)
+                        ON DELETE CASCADE,
+                    evidence_id INTEGER NOT NULL REFERENCES structured_memory_evidence(id)
+                        ON DELETE CASCADE,
+                    evidence_role TEXT NOT NULL DEFAULT 'supporting'
+                        CHECK (evidence_role IN ('supporting', 'contradictory')),
+                    linked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (inference_id, evidence_id)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_user_model_inference_evidence
+                ON user_model_inference_evidence(inference_id, evidence_id)
+            """)
+            inference_evidence_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(user_model_inference_evidence)"
+                )
+            }
+            if "evidence_role" not in inference_evidence_columns:
+                connection.execute(
+                    """ALTER TABLE user_model_inference_evidence
+                       ADD COLUMN evidence_role TEXT NOT NULL DEFAULT 'supporting'
+                       CHECK (evidence_role IN ('supporting', 'contradictory'))"""
+                )
+
             # Agent execution traces are separate from user memory. By default
             # they retain operational metadata only; raw text capture is opt-in
             # at the ExperienceStore API boundary.
@@ -250,6 +329,20 @@ def _initialize_schema(connection):
                         "ALTER TABLE structured_memories "
                         f"ADD COLUMN {column} {definition}"
                     )
+
+            # Legacy structured rows only retain their latest source reference.
+            # Backfill that surviving reference without fabricating older evidence.
+            connection.execute("""
+                INSERT OR IGNORE INTO structured_memory_evidence (
+                    memory_id, source_message_id, evidence_kind, confidence,
+                    observed_at
+                )
+                SELECT sm.id, sm.source_message_id, 'legacy_source',
+                       sm.confidence, COALESCE(m.created_at, sm.created_at)
+                FROM structured_memories AS sm
+                JOIN messages AS m ON m.id = sm.source_message_id
+                WHERE m.role = 'user'
+            """)
 
             message_columns = {
                 row["name"]
