@@ -1,6 +1,9 @@
 from datetime import datetime
 import logging
+import math
+import re
 import time
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from app.memory.database import initialize_database
@@ -21,6 +24,7 @@ from app.memory.structured_service import StructuredMemoryService
 logger = logging.getLogger(__name__)
 
 MAX_MEMORY_CONTEXT_CHARS = 6000
+MAX_MEMORY_CONTEXT_TOKENS = 1800
 MAX_MEMORY_MESSAGE_CHARS = 800
 MAX_STRUCTURED_MEMORY_LINE_CHARS = 500
 
@@ -42,6 +46,13 @@ _MEMORY_QUERY_STOP_WORDS = {
     "talk", "talked", "talking", "remember", "recall",
     "summarize", "summary", "yesterday", "today",
 }
+_HISTORICAL_MEMORY_QUERY = re.compile(
+    r"\b(?:used to|previously|formerly|before|in the past|historical|"
+    r"what was .* at the time)\b",
+    re.IGNORECASE,
+)
+_AS_OF_DATE = re.compile(r"\bas of\s+(\d{4}-\d{2}-\d{2})\b", re.IGNORECASE)
+_LOCAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
 def _memory_terms(text: str) -> set[str]:
@@ -57,6 +68,64 @@ def _memory_terms(text: str) -> set[str]:
         if len(word) > 2
         and word not in _MEMORY_QUERY_STOP_WORDS
     }
+
+
+def _estimated_tokens(text: str) -> int:
+    """Conservative provider-neutral estimate; no tokenizer is shared by all providers."""
+    return math.ceil(len(text.encode("utf-8")) / 3)
+
+
+def _temporal_local_date(value: str) -> date:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(_LOCAL_TIMEZONE)
+    return parsed.date()
+
+
+def _fit_context_budget(context: str) -> str:
+    if (
+        len(context) <= MAX_MEMORY_CONTEXT_CHARS
+        and _estimated_tokens(context) <= MAX_MEMORY_CONTEXT_TOKENS
+    ):
+        return context
+
+    suffix = "[Memory context shortened to fit the memory budget]"
+    prioritized = []
+    for index, line in enumerate(context.splitlines()):
+        if line.startswith("[CONTEXT]"):
+            priority = 3
+        elif line.startswith("[MATCH]"):
+            priority = 2
+        elif line.startswith("- ") or line.startswith("[HISTORICAL] - "):
+            priority = 1
+        else:
+            priority = 0
+        prioritized.append((priority, index, line))
+
+    selected_indexes = set()
+    used_chars = 0
+    used_tokens = 0
+    for _, index, line in sorted(prioritized):
+        separator_chars = 1 if selected_indexes else 0
+        candidate_chars = len(line) + separator_chars
+        candidate_tokens = _estimated_tokens(line) + (1 if selected_indexes else 0)
+        if (
+            used_chars + candidate_chars + len(suffix) + 1 > MAX_MEMORY_CONTEXT_CHARS
+            or used_tokens + candidate_tokens + _estimated_tokens(suffix) + 1
+            > MAX_MEMORY_CONTEXT_TOKENS
+        ):
+            break
+        selected_indexes.add(index)
+        used_chars += candidate_chars
+        used_tokens += candidate_tokens
+
+    if not selected_indexes:
+        return suffix[:MAX_MEMORY_CONTEXT_CHARS]
+    selected = [
+        line for index, line in enumerate(context.splitlines())
+        if index in selected_indexes
+    ]
+    return "\n".join([*selected, suffix])
 
 
 # --------------------------------------------------
@@ -217,21 +286,73 @@ class MemoryService:
         if not query_words:
             return []
 
-        memories = self.structured_memory.get_all()
+        as_of_match = _AS_OF_DATE.search(text)
+        historical_query = bool(
+            _HISTORICAL_MEMORY_QUERY.search(text) or as_of_match
+        )
+        memories = self.structured_memory.get_all(
+            include_history=historical_query,
+        )
+        as_of = date.fromisoformat(as_of_match.group(1)) if as_of_match else None
+        effective_date = as_of or datetime.now(_LOCAL_TIMEZONE).date()
 
         relevant = {}
 
         for memory in memories:
+
+            valid_from = memory.get("valid_from")
+            valid_to = memory.get("valid_to")
+            if as_of is not None and not valid_from:
+                # An undated record cannot safely answer a date-specific query.
+                continue
+            try:
+                from_date = (
+                    _temporal_local_date(str(valid_from))
+                    if valid_from else None
+                )
+                to_date = (
+                    _temporal_local_date(str(valid_to))
+                    if valid_to else None
+                )
+            except ValueError:
+                continue
+            if (
+                (from_date and from_date > effective_date)
+                or (
+                    to_date
+                    and to_date < effective_date
+                    and (as_of is not None or not historical_query)
+                )
+            ):
+                continue
 
             memory_words = _memory_terms(
                 f"{memory['key']} {memory['value']}"
             )
 
             matching_count = len(query_words & memory_words)
+            key_words = _memory_terms(memory["key"])
+            key_matching_count = len(query_words & key_words)
 
             if matching_count:
+                normalized_query = " ".join(text.casefold().split())
+                normalized_key = " ".join(
+                    memory["key"].replace("_", " ").casefold().split()
+                )
+                normalized_value = " ".join(memory["value"].casefold().split())
+                exact_key_match = int(
+                    len(normalized_key) > 2 and normalized_key in normalized_query
+                )
+                exact_value_match = int(
+                    len(normalized_value) > 2 and normalized_value in normalized_query
+                )
+                current_match = int(memory.get("status") == "current")
                 rank = (
+                    exact_key_match,
+                    exact_value_match,
+                    current_match if not historical_query else 1 - current_match,
                     matching_count,
+                    key_matching_count,
                     str(memory.get("updated_at") or ""),
                     int(memory.get("id") or 0),
                 )
@@ -242,7 +363,10 @@ class MemoryService:
                 existing = relevant.get(identity)
 
                 if existing is None or rank > existing[0]:
-                    relevant[identity] = (rank, memory)
+                    candidate = dict(memory)
+                    if memory.get("status") == "historical":
+                        candidate["retrieval_temporal_status"] = "historical"
+                    relevant[identity] = (rank, candidate)
 
         ordered = sorted(
             relevant.values(),
@@ -376,19 +500,33 @@ class MemoryService:
         # the final context limit before older conversation snippets.
         structured_lines = []
         if structured_memories:
-            structured_lines = ["KNOWN FACTS AND PREFERENCES"]
+            structured_lines = ["STRUCTURED MEMORY RECORDS"]
             for memory in structured_memories:
                 memory_type = " ".join(str(memory["type"]).split())
                 key = " ".join(str(memory["key"]).split())
                 value = " ".join(str(memory["value"]).split())
                 line = (
                     f"- {memory_type}: {key} = {value}"
-                    + (
-                        f" (updated {memory['updated_at']} UTC)"
-                        if memory.get("updated_at")
-                        else ""
-                    )
                 )
+                if memory.get("retrieval_temporal_status") == "historical":
+                    line = "[HISTORICAL] " + line
+                metadata = []
+                if memory.get("confidence") is not None:
+                    metadata.append(
+                        f"confidence={float(memory['confidence']):.2f}"
+                    )
+                if memory.get("valid_from"):
+                    metadata.append(f"valid from {memory['valid_from']}")
+                if memory.get("valid_to"):
+                    metadata.append(f"valid through {memory['valid_to']}")
+                if memory.get("source_message_id") is not None:
+                    metadata.append(
+                        f"source message #{memory['source_message_id']}"
+                    )
+                if memory.get("updated_at"):
+                    metadata.append(f"updated {memory['updated_at']} UTC")
+                if metadata:
+                    line += " (" + "; ".join(metadata) + ")"
                 if len(line) > MAX_STRUCTURED_MEMORY_LINE_CHARS:
                     line = (
                         line[:MAX_STRUCTURED_MEMORY_LINE_CHARS - 3].rstrip()
@@ -461,11 +599,7 @@ class MemoryService:
             else "No relevant memory was found."
         )
 
-        if len(context) > MAX_MEMORY_CONTEXT_CHARS:
-            suffix = "\n[Memory context truncated]"
-            available = MAX_MEMORY_CONTEXT_CHARS - len(suffix)
-            context = context[:available].rsplit("\n", 1)[0].rstrip()
-            context = (context + suffix)[:MAX_MEMORY_CONTEXT_CHARS]
+        context = _fit_context_budget(context)
 
         matching_memories = [
             memory
@@ -482,9 +616,9 @@ class MemoryService:
             for line in context.splitlines()
         )
         injected_structured = 0
-        if "KNOWN FACTS AND PREFERENCES\n" in context:
+        if "STRUCTURED MEMORY RECORDS\n" in context:
             structured_section = context.split(
-                "KNOWN FACTS AND PREFERENCES\n",
+                "STRUCTURED MEMORY RECORDS\n",
                 1,
             )[1].split("\n\n", 1)[0]
             injected_structured = sum(

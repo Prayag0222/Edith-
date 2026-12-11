@@ -1,12 +1,11 @@
 import threading
 import time
 import unittest
-from unittest.mock import patch
 
 from app.conversation.service import ConversationService
 from app.core.assistant import EdithAssistant
 from app.llm.client import OllamaClient
-from app.memory.background_worker import BackgroundMemoryWorker
+from app.memory.workers.worker_manager import BackgroundMemoryWorker
 
 
 class _Vector:
@@ -24,8 +23,9 @@ class _MemoryService:
         self.embedding_service = _Embeddings()
         self.sync_writes = []
 
-    def store_message(self, *args):
-        self.sync_writes.append(args)
+    def store_message(self, session_id, role, content):
+        self.sync_writes.append((session_id, role, content))
+        return len(self.sync_writes)
 
     def get_context(self, text):
         return "memory context"
@@ -34,9 +34,11 @@ class _MemoryService:
 class _MemoryManager:
     def __init__(self):
         self.messages = []
+        self.source_message_ids = []
 
-    def process_message(self, message):
+    def process_message(self, message, source_message_id=None):
         self.messages.append(message)
+        self.source_message_ids.append(source_message_id)
         return []
 
 
@@ -66,29 +68,25 @@ class BackgroundMemoryWorkerTests(unittest.TestCase):
         worker = BackgroundMemoryWorker(memory, manager)
         conversation = ConversationService(memory, worker)
 
-        with patch(
-            "app.memory.background_worker.save_message",
-            side_effect=[1, 2],
-        ) as save_message, patch(
-            "app.memory.background_worker.save_embedding",
-        ) as save_embedding:
-            try:
-                response = EdithAssistant().respond(
-                    conversation,
-                    _LLM(),
-                    manager,
-                    "Remember this.",
-                )
-                worker.close()
-            finally:
-                if not worker.shutdown_event.is_set():
-                    worker.close()
+        try:
+            response = EdithAssistant().respond(
+                conversation,
+                _LLM(),
+                manager,
+                "Remember this.",
+            )
+            worker.wait_until_idle()
+        finally:
+            worker.close()
 
         self.assertEqual(response, "Reply.")
-        self.assertEqual(memory.sync_writes, [])
-        self.assertEqual(save_message.call_count, 2)
-        self.assertEqual(save_embedding.call_count, 1)
+        self.assertEqual(len(memory.sync_writes), 2)
+        self.assertEqual(
+            [write[1] for write in memory.sync_writes],
+            ["user", "assistant"],
+        )
         self.assertEqual(manager.messages, ["Remember this."])
+        self.assertEqual(manager.source_message_ids, [1])
 
     def test_foreground_streams_share_worker_request_lock(self):
         class Vesper:
@@ -104,7 +102,10 @@ class BackgroundMemoryWorkerTests(unittest.TestCase):
 
         client = OllamaClient(Vesper())
         worker = BackgroundMemoryWorker(object(), object(), client)
-        self.assertIs(worker.llm_lock, client.request_lock)
+        self.assertIs(
+            worker.extraction_worker.llm_lock,
+            client.request_lock,
+        )
         worker.close()
 
         active = 0

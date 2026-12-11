@@ -27,7 +27,7 @@ class _BackgroundWorker:
     def submit_message(self, *args):
         pass
 
-    def submit_extraction(self, *args):
+    def submit_extraction(self, *args, **kwargs):
         pass
 
 
@@ -35,7 +35,7 @@ class _StructuredMemory:
     def __init__(self, memories):
         self.memories = memories
 
-    def get_all(self):
+    def get_all(self, *, include_history=False):
         return self.memories
 
 
@@ -81,7 +81,7 @@ class PersonalAssistantRecallTests(unittest.TestCase):
             "What is my preferred editor?"
         )
 
-        self.assertEqual(result, [editor_memory])
+        self.assertEqual(result[0], editor_memory)
 
     def test_structured_memory_search_uses_whole_terms(self):
         service = MemoryService.__new__(MemoryService)

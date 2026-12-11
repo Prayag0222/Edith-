@@ -75,7 +75,19 @@ class MemoryExtractorTests(unittest.TestCase):
         extractor = MemoryExtractor(llm)
 
         for message, expected in cases:
-            self.assertEqual(extractor.extract(message), expected)
+            result = extractor.extract(message)
+            self.assertEqual(
+                [
+                    {field: memory[field] for field in ("type", "key", "value")}
+                    for memory in result["memories"]
+                ],
+                expected["memories"],
+            )
+            for memory in result["memories"]:
+                self.assertIsNone(memory["confidence"])
+                self.assertEqual(memory["importance"], 0.5)
+                self.assertIsNone(memory["valid_from"])
+                self.assertIsNone(memory["valid_to"])
 
         self.assertEqual(len(llm.prompts), len(cases))
         self.assertEqual(llm.tasks, ["memory_extraction"] * len(cases))
@@ -91,17 +103,20 @@ class MemoryExtractorTests(unittest.TestCase):
         self.assertIn("treat it as temporary and DO NOT store it", prompt)
         self.assertIn('User: "What is the weather today?"', prompt)
         self.assertIn('Output: {"memories": []}', prompt)
+        self.assertIn("confidence", prompt)
+        self.assertIn("importance", prompt)
+        self.assertIn("valid_from", prompt)
 
     def test_manager_persists_extracted_memories(self):
         manager = MemoryManager.__new__(MemoryManager)
         manager.extractor = Mock(
-            return_value={
+            extract=Mock(return_value={
                 "memories": [{
                     "type": "preference",
                     "key": "response_style",
                     "value": "Prefers concise technical explanations.",
                 }]
-            }
+            })
         )
         manager.structured_memory = Mock()
         manager.structured_memory.remember.return_value = 27
@@ -114,8 +129,46 @@ class MemoryExtractorTests(unittest.TestCase):
             "preference",
             "response_style",
             "Prefers concise technical explanations.",
+            confidence=None,
+            importance=0.5,
+            source_message_id=None,
+            valid_from=None,
+            valid_to=None,
         )
         self.assertEqual(saved[0]["id"], 27)
+        self.assertEqual(saved[0]["importance"], 0.5)
+        self.assertIsNone(saved[0]["source_message_id"])
+
+    def test_metadata_is_validated_and_returned(self):
+        llm = _StubLLM([json.dumps({
+            "memories": [{
+                "type": "goal",
+                "key": "vesper_goal",
+                "value": "Build a local-first assistant.",
+                "confidence": 0.93,
+                "importance": 0.88,
+                "valid_from": "2026-01-01",
+                "valid_to": None,
+            }]
+        })])
+
+        memory = MemoryExtractor(llm).extract("My goal is building VESPER.")["memories"][0]
+        self.assertEqual(memory["type"], "goal")
+        self.assertEqual(memory["confidence"], 0.93)
+        self.assertEqual(memory["importance"], 0.88)
+        self.assertEqual(memory["valid_from"], "2026-01-01")
+
+        invalid = _StubLLM([json.dumps({
+            "memories": [{
+                "type": "fact",
+                "key": "x",
+                "value": "y",
+                "confidence": 1.4,
+                "importance": 0.5,
+            }]
+        })])
+        with self.assertRaisesRegex(ValueError, "scores"):
+            MemoryExtractor(invalid).extract("A durable fact")
 
 
 if __name__ == "__main__":

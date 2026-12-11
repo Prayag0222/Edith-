@@ -18,6 +18,7 @@ class MemoryManager:
     def process_message(
         self,
         user_message: str,
+        source_message_id=None,
     ):
         self.last_extraction_stats = {
             "extracted": 0,
@@ -40,6 +41,11 @@ class MemoryManager:
                 memory["type"],
                 memory["key"],
                 memory["value"],
+                confidence=memory.get("confidence"),
+                importance=memory.get("importance", 0.5),
+                source_message_id=source_message_id,
+                valid_from=memory.get("valid_from"),
+                valid_to=memory.get("valid_to"),
             )
 
             if memory_id is None:
@@ -50,6 +56,11 @@ class MemoryManager:
                 "type": memory["type"],
                 "key": memory["key"],
                 "value": memory["value"],
+                "confidence": memory.get("confidence"),
+                "importance": memory.get("importance", 0.5),
+                "source_message_id": source_message_id,
+                "valid_from": memory.get("valid_from"),
+                "valid_to": memory.get("valid_to"),
             })
             self.last_extraction_stats["saved"] = len(saved_memories)
 

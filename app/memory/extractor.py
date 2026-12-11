@@ -1,6 +1,7 @@
 import json
 import logging
-from app.core.config import settings
+import math
+from datetime import datetime, timezone
 
 
 logger = logging.getLogger(__name__)
@@ -36,8 +37,8 @@ class MemoryExtractor:
         Only create a memory when ALL of these are true:
 
         1. The information is explicitly stated by the user.
-        2. It describes the user, the user's stable preference,
-        the user's long-term project, or an important person/relationship.
+        2. It describes the user, a stable preference, durable goal or habit,
+        long-term project, technical fact, or important person/relationship.
         3. It is likely to remain useful beyond the current conversation.
         4. It is not merely temporary, current, or conversational.
 
@@ -100,19 +101,19 @@ class MemoryExtractor:
         CLASSIFICATION EXAMPLES
 
         User: "I'm building VESPER, a local-first personal AI assistant using Ollama."
-        Output: {{"memories": [{{"type": "project", "key": "vesper_project", "value": "Building VESPER, a local-first personal AI assistant using Ollama."}}]}}
+        Output: {{"memories": [{{"type": "project", "key": "vesper_project", "value": "Building VESPER, a local-first personal AI assistant using Ollama.", "confidence": 0.98, "importance": 0.9, "valid_from": null, "valid_to": null}}]}}
 
         User: "I prefer offline and open-source software."
-        Output: {{"memories": [{{"type": "preference", "key": "software_preference", "value": "Prefers offline and open-source software."}}]}}
+        Output: {{"memories": [{{"type": "preference", "key": "software_preference", "value": "Prefers offline and open-source software.", "confidence": 0.98, "importance": 0.8, "valid_from": null, "valid_to": null}}]}}
 
         User: "My project uses Next.js, Express and PostgreSQL."
-        Output: {{"memories": [{{"type": "project", "key": "project_technology_stack", "value": "Uses Next.js, Express and PostgreSQL."}}]}}
+        Output: {{"memories": [{{"type": "project", "key": "project_technology_stack", "value": "Uses Next.js, Express and PostgreSQL.", "confidence": 0.98, "importance": 0.8, "valid_from": null, "valid_to": null}}]}}
 
         User: "What is the weather today?"
         Output: {{"memories": []}}
 
         User: "Remember that I prefer concise technical explanations."
-        Output: {{"memories": [{{"type": "preference", "key": "response_style", "value": "Prefers concise technical explanations."}}]}}
+        Output: {{"memories": [{{"type": "preference", "key": "response_style", "value": "Prefers concise technical explanations.", "confidence": 0.98, "importance": 0.8, "valid_from": null, "valid_to": null}}]}}
 
         ==================================================
         WHAT SHOULD BE STORED
@@ -124,6 +125,7 @@ class MemoryExtractor:
         - Stable preferences
         - Explicit long-term response-language preferences
         - Long-term projects
+        - Durable goals and recurring habits
         - Stable technology choices for the user's projects
         - Important people and relationships
         - Persistent choices or configurations
@@ -182,6 +184,8 @@ class MemoryExtractor:
         preference
         project
         person
+        goal
+        habit
 
         Do not invent other types.
 
@@ -196,6 +200,23 @@ class MemoryExtractor:
         - use snake_case
         - describe the actual fact
         - be stable enough to identify the same memory later
+
+        ==================================================
+        CONFIDENCE AND IMPORTANCE
+
+        Include a confidence score from 0.0 to 1.0 based on how explicitly
+        and unambiguously the user stated the information. Do not assign high
+        confidence to an inference; this classifier should only store explicit
+        statements.
+
+        Include an importance score from 0.0 to 1.0 based on expected durable
+        usefulness to future assistance. Do not use importance as confidence.
+
+        TEMPORAL VALIDITY
+
+        Include valid_from and valid_to. Use an ISO 8601 date or timestamp only
+        when the user explicitly supplied a validity boundary; otherwise use
+        null. Do not guess dates from relative language.
 
         ==================================================
         VALUE RULE
@@ -227,6 +248,10 @@ class MemoryExtractor:
         type
         key
         value
+        confidence
+        importance
+        valid_from
+        valid_to
 
         If nothing qualifies as durable memory:
 
@@ -269,6 +294,11 @@ class MemoryExtractor:
                 )
                 raise ValueError("Extraction response must be a JSON object")
 
+            if set(result) != {"memories"}:
+                raise ValueError(
+                    "Extraction response must contain only the memories field"
+                )
+
             memories = result.get("memories")
 
             if not isinstance(memories, list):
@@ -283,30 +313,74 @@ class MemoryExtractor:
 
             for memory in memories:
                 if not isinstance(memory, dict):
+                    logger.warning(
+                        "[MEMORY] Extraction candidate skipped: expected an object"
+                    )
                     continue
 
                 memory_type = memory.get("type")
                 key = memory.get("key")
                 value = memory.get("value")
 
+                if isinstance(memory_type, str):
+                    memory_type = memory_type.strip().lower()
+
                 if memory_type not in {
                     "fact",
                     "preference",
                     "project",
                     "person",
+                    "goal",
+                    "habit",
                 }:
+                    logger.warning(
+                        "[MEMORY] Extraction candidate skipped: unsupported type"
+                    )
                     continue
 
                 if not isinstance(key, str) or not key.strip():
+                    logger.warning(
+                        "[MEMORY] Extraction candidate skipped: invalid key"
+                    )
                     continue
 
                 if not isinstance(value, str) or not value.strip():
+                    logger.warning(
+                        "[MEMORY] Extraction candidate skipped: invalid value"
+                    )
                     continue
+
+                confidence = self._score(
+                    memory.get("confidence"),
+                    optional=True,
+                )
+                importance = self._score(memory.get("importance", 0.5))
+                valid_from = self._temporal_value(
+                    memory.get("valid_from"),
+                    "valid_from",
+                )
+                valid_to = self._temporal_value(
+                    memory.get("valid_to"),
+                    "valid_to",
+                )
+                if (
+                    valid_from
+                    and valid_to
+                    and self._parse_temporal_value(valid_to)
+                    < self._parse_temporal_value(valid_from)
+                ):
+                    raise ValueError(
+                        "Extraction valid_to precedes valid_from"
+                    )
 
                 valid_memories.append({
                     "type": memory_type,
                     "key": key.strip(),
                     "value": value.strip(),
+                    "confidence": confidence,
+                    "importance": importance,
+                    "valid_from": valid_from,
+                    "valid_to": valid_to,
                 })
 
             return {
@@ -318,3 +392,36 @@ class MemoryExtractor:
                 "[MEMORY] Extraction returned malformed JSON"
             )
             raise ValueError("Extraction response was not valid JSON") from error
+
+    @staticmethod
+    def _score(value, optional=False):
+        if value is None and optional:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Extraction scores must be numbers from 0 to 1")
+        value = float(value)
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ValueError("Extraction scores must be numbers from 0 to 1")
+        return value
+
+    @staticmethod
+    def _temporal_value(value, field_name):
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must be an ISO date/time or null")
+        value = value.strip()
+        try:
+            MemoryExtractor._parse_temporal_value(value)
+        except ValueError as error:
+            raise ValueError(
+                f"{field_name} must be an ISO date/time or null"
+            ) from error
+        return value
+
+    @staticmethod
+    def _parse_temporal_value(value):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed

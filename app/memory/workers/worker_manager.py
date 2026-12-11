@@ -151,13 +151,20 @@ class BackgroundMemoryWorker:
 
             self._ensure_running()
 
+            receipt = {
+                "event": threading.Event(),
+                "message_id": None,
+                "error": None,
+            }
             self.persistence_queue.put({
                 "session_id": session_id,
                 "role": role,
                 "content": content,
+                "receipt": receipt,
             })
+            return receipt
 
-    def submit_extraction(self, user_message):
+    def submit_extraction(self, user_message, source_reference=None):
 
         if not user_message or not user_message.strip():
             return
@@ -169,6 +176,7 @@ class BackgroundMemoryWorker:
             self.extraction_queue.put({
                 "message": user_message,
                 "queued_at": time.monotonic(),
+                "source_reference": source_reference,
             })
 
     # ================================================

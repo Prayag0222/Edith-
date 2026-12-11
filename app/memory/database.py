@@ -6,7 +6,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -114,9 +114,39 @@ def _initialize_schema(connection):
                     key TEXT NOT NULL,
                     value TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    importance REAL NOT NULL DEFAULT 0.5,
+                    confidence REAL,
+                    source_message_id INTEGER REFERENCES messages(id)
+                        ON DELETE SET NULL,
+                    valid_from TEXT,
+                    valid_to TEXT,
+                    status TEXT NOT NULL DEFAULT 'current'
                 )
             """)
+
+            structured_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(structured_memories)"
+                )
+            }
+            structured_migrations = {
+                "importance": "REAL NOT NULL DEFAULT 0.5",
+                "confidence": "REAL",
+                "source_message_id": (
+                    "INTEGER REFERENCES messages(id) ON DELETE SET NULL"
+                ),
+                "valid_from": "TEXT",
+                "valid_to": "TEXT",
+                "status": "TEXT NOT NULL DEFAULT 'current'",
+            }
+            for column, definition in structured_migrations.items():
+                if column not in structured_columns:
+                    connection.execute(
+                        "ALTER TABLE structured_memories "
+                        f"ADD COLUMN {column} {definition}"
+                    )
 
             message_columns = {
                 row["name"]
@@ -162,6 +192,48 @@ def _initialize_schema(connection):
                     LOWER(TRIM(key))
                 )
             """)
+
+            # FTS5 is an optional SQLite capability. Keep the existing
+            # lexical scan available on builds that do not provide it.
+            fts_exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'message_fts'"
+            ).fetchone() is not None
+            try:
+                connection.execute("""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS message_fts
+                    USING fts5(content, content='messages', content_rowid='id',
+                              tokenize='unicode61')
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_insert
+                    AFTER INSERT ON messages BEGIN
+                        INSERT INTO message_fts(rowid, content)
+                        VALUES (new.id, new.content);
+                    END
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_delete
+                    AFTER DELETE ON messages BEGIN
+                        INSERT INTO message_fts(message_fts, rowid, content)
+                        VALUES ('delete', old.id, old.content);
+                    END
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_update
+                    AFTER UPDATE OF content ON messages BEGIN
+                        INSERT INTO message_fts(message_fts, rowid, content)
+                        VALUES ('delete', old.id, old.content);
+                        INSERT INTO message_fts(rowid, content)
+                        VALUES (new.id, new.content);
+                    END
+                """)
+                if not fts_exists:
+                    connection.execute(
+                        "INSERT INTO message_fts(message_fts) VALUES ('rebuild')"
+                    )
+            except sqlite3.OperationalError as error:
+                if "fts5" not in str(error).casefold():
+                    raise
 
             current_version = connection.execute(
                 "PRAGMA user_version"

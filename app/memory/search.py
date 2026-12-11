@@ -12,6 +12,7 @@ from app.memory.message_store import (
     load_messages_around,
     load_recent_messages,
     load_unindexed_messages,
+    search_messages_fts,
 )
 from app.memory.embeddings import EmbeddingService
 
@@ -76,6 +77,7 @@ MAX_SEARCH_RESULTS = 100
 MAX_HISTORICAL_CANDIDATES = 5000
 MAX_LEXICAL_CANDIDATES = 50_000
 INDEX_BATCH_SIZE = 1000
+RRF_RANK_CONSTANT = 60
 
 
 def _preferred_role(text: str):
@@ -104,6 +106,32 @@ def _lexical_score(query_terms: set[str], content_terms: set[str]) -> float:
 
 
 def _lexical_fallback(query_terms, preferred_role, top_k):
+    fts_messages = search_messages_fts(
+        query_terms,
+        limit=min(MAX_LEXICAL_CANDIDATES, 5000),
+    )
+    if fts_messages is not None:
+        results = []
+        for message in fts_messages:
+            if preferred_role and message["role"] != preferred_role:
+                continue
+            lexical_score = _lexical_score(
+                query_terms,
+                _query_terms(message["content"]),
+            )
+            results.append({
+                "message_id": message["id"],
+                "score": lexical_score,
+                "similarity": 0.0,
+                "lexical_score": lexical_score,
+                "role": message["role"],
+                "content": message["content"],
+                "created_at": message["created_at"],
+                "session_id": message["session_id"],
+                "is_match": True,
+            })
+        return results[:top_k]
+
     results = []
 
     for message in load_recent_messages(
@@ -140,6 +168,61 @@ def _lexical_fallback(query_terms, preferred_role, top_k):
         reverse=True,
     )
     return results[:top_k]
+
+
+def _reciprocal_rank_fusion(semantic_results, lexical_results, top_k):
+    """Fuse independent semantic and keyword rankings without score scales."""
+    fused = {}
+    for source, results in (("semantic", semantic_results), ("lexical", lexical_results)):
+        for rank, result in enumerate(results, start=1):
+            message_id = result["message_id"]
+            if message_id not in fused:
+                fused[message_id] = dict(result)
+                fused[message_id]["score"] = 0.0
+                fused[message_id]["retrieval_sources"] = []
+            fused[message_id]["score"] += 1.0 / (RRF_RANK_CONSTANT + rank)
+            fused[message_id]["retrieval_sources"].append(source)
+            for key in ("similarity", "lexical_score"):
+                if key in result:
+                    fused[message_id][key] = max(
+                        float(fused[message_id].get(key, 0.0)),
+                        float(result.get(key, 0.0)),
+                    )
+    return sorted(
+        fused.values(),
+        key=lambda item: (item["score"], item["message_id"]),
+        reverse=True,
+    )[:top_k]
+
+
+def _unindexed_lexical_matches(query_terms, preferred_role):
+    """Include messages whose embedding could not be stored yet."""
+    results = []
+
+    for message in load_unindexed_messages(limit=1000):
+        if preferred_role and message["role"] != preferred_role:
+            continue
+
+        lexical_score = _lexical_score(
+            query_terms,
+            _query_terms(message["content"]),
+        )
+        if lexical_score <= 0:
+            continue
+
+        results.append({
+            "message_id": message["id"],
+            "score": lexical_score,
+            "similarity": 0.0,
+            "lexical_score": lexical_score,
+            "role": message["role"],
+            "content": message["content"],
+            "created_at": message["created_at"],
+            "session_id": message["session_id"],
+            "is_match": True,
+        })
+
+    return results
 
 
 # --------------------------------------------------
@@ -254,10 +337,9 @@ def _rank_messages(
             content_terms,
         )
 
-        ranking_score = (
-            similarity_score * 0.65
-            + lexical_score * 0.35
-        )
+        # Keep this list purely semantic. Keyword rankings are fused as a
+        # separate ranked list below, avoiding an uncalibrated score blend.
+        ranking_score = similarity_score
 
         if (
             similarity_score < min_score
@@ -279,7 +361,8 @@ def _rank_messages(
 
     results.sort(
         key=lambda item: (
-            item["score"],
+            item["similarity"],
+            item["lexical_score"],
             item["message_id"],
         ),
         reverse=True,
@@ -399,7 +482,7 @@ def search_messages_in_range(
 
     query_embedding = embedding_service.encode(text)
 
-    return _rank_messages(
+    semantic_results = _rank_messages(
         messages=messages,
         message_embeddings=message_embeddings,
         query_embedding=query_embedding,
@@ -407,6 +490,37 @@ def search_messages_in_range(
         min_score=min_score,
         preferred_role=preferred_role,
         query_terms=query_terms,
+    )
+
+    lexical_results = []
+    for message in messages:
+        if preferred_role and message["role"] != preferred_role:
+            continue
+        lexical_score = _lexical_score(
+            query_terms,
+            _query_terms(message["content"]),
+        )
+        if lexical_score <= 0:
+            continue
+        lexical_results.append({
+            "message_id": message["id"],
+            "score": lexical_score,
+            "similarity": 0.0,
+            "lexical_score": lexical_score,
+            "role": message["role"],
+            "content": message["content"],
+            "created_at": message["created_at"],
+            "session_id": message["session_id"],
+            "is_match": True,
+        })
+    lexical_results.sort(
+        key=lambda item: (item["lexical_score"], item["message_id"]),
+        reverse=True,
+    )
+    return _reciprocal_rank_fusion(
+        semantic_results,
+        lexical_results[:max(top_k, 20)],
+        top_k,
     )
 
 
@@ -579,14 +693,23 @@ def search_memory(
             top_k,
         )
 
-    if results or not query_terms:
+    if not query_terms:
         return results
 
-    return _lexical_fallback(
+    lexical_results = _lexical_fallback(
         query_terms,
         preferred_role,
-        top_k,
+        max(top_k, 20),
     )
+    # Preserve visibility for very recent records when indexing or the FTS
+    # table is being repaired. FTS and this bounded scan are deduplicated.
+    for item in _unindexed_lexical_matches(query_terms, preferred_role):
+        if all(existing["message_id"] != item["message_id"] for existing in lexical_results):
+            lexical_results.append(item)
+
+    if results:
+        return _reciprocal_rank_fusion(results, lexical_results, top_k)
+    return lexical_results[:top_k]
 
 
 # --------------------------------------------------

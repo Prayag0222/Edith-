@@ -1,6 +1,7 @@
 from app.memory.structured_store import (
     upsert_structured_memory,
     load_structured_memories,
+    load_structured_memory_history,
     update_structured_memory,
     delete_structured_memory,
     find_structured_memory,
@@ -12,6 +13,8 @@ VALID_MEMORY_TYPES = {
     "preference",
     "project",
     "person",
+    "goal",
+    "habit",
 }
 
 
@@ -22,6 +25,12 @@ class StructuredMemoryService:
         memory_type: str,
         key: str,
         value: str,
+        *,
+        confidence=None,
+        importance=0.5,
+        source_message_id=None,
+        valid_from=None,
+        valid_to=None,
     ):
 
         if not all(
@@ -50,10 +59,15 @@ class StructuredMemoryService:
             memory_type,
             key,
             value,
+            confidence=confidence,
+            importance=importance,
+            source_message_id=source_message_id,
+            valid_from=valid_from,
+            valid_to=valid_to,
         )
 
-    def get_all(self):
-        return load_structured_memories()
+    def get_all(self, *, include_history=False):
+        return load_structured_memories(include_history=include_history)
 
     def update(
         self,
@@ -82,6 +96,9 @@ class StructuredMemoryService:
             memory_type,
             key,
         )
+
+    def get_history(self, memory_type: str, key: str):
+        return load_structured_memory_history(memory_type, key)
 
     def get(
         self,
