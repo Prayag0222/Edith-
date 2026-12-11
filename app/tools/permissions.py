@@ -1,4 +1,6 @@
+import copy
 import secrets
+import threading
 import time
 from typing import Dict, Optional, Tuple
 
@@ -6,11 +8,18 @@ from typing import Dict, Optional, Tuple
 class PermissionManager:
     def __init__(self, ttl_seconds: int = 30):
         self.ttl_seconds = ttl_seconds
-        self.pending: Dict[str, Tuple[dict, float]] = {}
+        self._pending: Dict[str, Tuple[dict, float]] = {}
+        self._lock = threading.Lock()
 
-    def queue(self, name: str, arguments: dict) -> dict:
+    def queue(self, name: str, arguments: dict, *, risk: str) -> dict:
+        if risk not in {"normal", "confirm"}:
+            return {"ok": False, "status": "denied", "message": "Invalid confirmation risk"}
         confirmation_id = secrets.token_urlsafe(8)
-        self.pending[confirmation_id] = ({"name": name, "arguments": dict(arguments)}, time.monotonic() + self.ttl_seconds)
+        request = {
+            "name": str(name), "arguments": copy.deepcopy(arguments), "risk": risk,
+        }
+        with self._lock:
+            self._pending[confirmation_id] = (request, time.monotonic() + self.ttl_seconds)
         return {
             "ok": False,
             "status": "confirmation_required",
@@ -21,18 +30,19 @@ class PermissionManager:
         }
 
     def confirm(self, confirmation_id: str) -> Optional[dict]:
-        item = self.pending.get(str(confirmation_id))
-        if not item:
-            return None
-        request, expires = item
-        if time.monotonic() >= expires:
-            self.pending.pop(str(confirmation_id), None)
-            return {"ok": False, "status": "confirmation_expired"}
-        self.pending.pop(str(confirmation_id), None)
-        return request
+        with self._lock:
+            item = self._pending.pop(str(confirmation_id), None)
+            if not item:
+                return None
+            request, expires = item
+            if time.monotonic() >= expires:
+                return {"ok": False, "status": "confirmation_expired"}
+            return copy.deepcopy(request)
 
     def reject(self, confirmation_id: str) -> dict:
-        if self.pending.pop(str(confirmation_id), None):
+        with self._lock:
+            item = self._pending.pop(str(confirmation_id), None)
+        if item:
             return {"ok": True, "status": "confirmation_rejected"}
         return {"ok": False, "status": "confirmation_not_found"}
 

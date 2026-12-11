@@ -115,6 +115,9 @@ _add("inspect_file", "Inspect file metadata or PDF content.",
 _add("extract_pdf_text", "Extract and chunk PDF text for local summarization.",
      _schema({"path": {"type": "string"}, "max_pages": {"type": "integer"}, "chunk_chars": {"type": "integer"}},
              ["path"]), file_tools.extract_pdf_text, "files")
+_add("play_cached_video", "Play a video already returned by a YouTube search.",
+     _schema({"ordinal": {"type": "string", "enum": ["1st", "first", "2nd", "second", "3rd", "third"]}},
+             ["ordinal"]), browser_tools.play_cached_video, "browser")
 _add("move_file", "Move or rename a file after confirmation.",
      _schema({"source": {"type": "string"}, "destination": {"type": "string"}},
              ["source", "destination"]),
@@ -143,6 +146,7 @@ registry.register(ToolSpec(
     parameters=_schema({"confirmation_id": {"type": "string"}}, ["confirmation_id"]),
     handler=lambda confirmation_id: orchestrator.confirm(confirmation_id),
     domain="permissions",
+    risk="blocked",
 ))
 registry.register(ToolSpec(
     name="reject_action",
@@ -150,6 +154,7 @@ registry.register(ToolSpec(
     parameters=_schema({"confirmation_id": {"type": "string"}}, ["confirmation_id"]),
     handler=lambda confirmation_id: orchestrator.permissions.reject(confirmation_id),
     domain="permissions",
+    risk="blocked",
 ))
 
 TOOL_SCHEMAS = registry.schemas("")

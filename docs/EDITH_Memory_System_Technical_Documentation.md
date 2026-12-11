@@ -1001,6 +1001,11 @@ approved replanning. Completion requires task-linked evidence; evidence
 references are provenance pointers and are not automatically verified by the
 planning service. Planning does not execute tasks or alter assistant behavior.
 
+On-demand plan review and controlled tool permissions are documented in
+[`PROACTIVE_INTELLIGENCE.md`](PROACTIVE_INTELLIGENCE.md). Objective review
+returns evidence-linked suggestions; it does not schedule work or execute
+tools.
+
 Start with these files when changing memory behavior:
 
 1. `app/memory/service.py` — public API, retrieval coordination, context and
