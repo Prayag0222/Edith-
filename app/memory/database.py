@@ -6,7 +6,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -18,6 +18,8 @@ _REQUIRED_TABLES = {
     "structured_memory_evidence",
     "user_model_inferences",
     "user_model_inference_evidence",
+    "learning_candidates",
+    "learning_candidate_evidence",
 }
 _REQUIRED_INDEXES = {
     "idx_memory_vectors_message_id",
@@ -30,6 +32,7 @@ _REQUIRED_INDEXES = {
     "idx_structured_evidence_memory",
     "idx_user_model_inferences_status",
     "idx_user_model_inference_evidence",
+    "idx_learning_candidate_evidence_trace",
 }
 
 
@@ -305,6 +308,38 @@ def _initialize_schema(connection):
             connection.execute("""
                 CREATE INDEX IF NOT EXISTS idx_experience_traces_started_at
                 ON experience_traces(started_at)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS learning_candidates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    strategy_key TEXT NOT NULL UNIQUE,
+                    tool_names TEXT NOT NULL,
+                    confidence REAL NOT NULL CHECK (
+                        confidence >= 0.0 AND confidence <= 1.0
+                    ),
+                    status TEXT NOT NULL DEFAULT 'candidate' CHECK (
+                        status IN ('candidate', 'accepted', 'rejected')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at TEXT
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS learning_candidate_evidence (
+                    candidate_id INTEGER NOT NULL REFERENCES learning_candidates(id)
+                        ON DELETE CASCADE,
+                    trace_id INTEGER NOT NULL REFERENCES experience_traces(id)
+                        ON DELETE CASCADE,
+                    evidence_role TEXT NOT NULL CHECK (
+                        evidence_role IN ('supporting', 'contradictory')
+                    ),
+                    PRIMARY KEY (candidate_id, trace_id)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_learning_candidate_evidence_trace
+                ON learning_candidate_evidence(trace_id)
             """)
 
             structured_columns = {

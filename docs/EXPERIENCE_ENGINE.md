@@ -46,8 +46,7 @@ Unknown is a valid and expected outcome: many conversational turns do not
 request a verifiable task, and a generated answer is not proof that the user
 goal was achieved. Future Learning Engine components should treat `unknown` as
 unlabeled evidence, not success or failure, and should evaluate only explicit
-verified outcomes as outcome labels. This phase adds no automatic learning or
-training.
+verified outcomes as outcome labels.
 
 ## Storage and retention
 
@@ -62,7 +61,8 @@ Legacy `status` values and rows remain intact. Existing `success` and `error`
 statuses backfill the observable response state; legacy `empty` rows retain a
 NULL response status because that value cannot be safely mapped. All migrated
 task outcomes default to `unknown`. No existing memory or conversation row is
-changed by this feature.
+changed by this feature. Schema version 8 adds `learning_candidates` and
+`learning_candidate_evidence`; prior traces are not rewritten.
 
 ## Interfaces
 
@@ -74,6 +74,22 @@ changed by this feature.
   available for lifecycle coordination and tests; `close()` drains and stops.
 - `BackgroundMemoryWorker` starts, reports, drains, and closes this worker with
   the other background workers.
+- `LearningEngine.analyze()` groups only verified `succeeded` and `failed`
+  traces that share a non-empty tool-name set. It creates a reviewable
+  candidate after at least two successes and confidence of at least 0.67.
+  Successful traces are supporting references and failed traces are
+  contradictory references. Unknown outcomes, response status, task text and
+  result text do not contribute.
+- `LearningEngine.review(id, decision)` marks a candidate `accepted` or
+  `rejected`. This is a review record only; it does not execute a strategy,
+  change assistant behavior, or promote a candidate into a user fact.
+- Re-running analysis is idempotent by trace reference. Existing evidence is
+  not counted again, and reviewed candidates keep their review status.
+
+The current Learning Engine performs narrow pattern detection over identical
+tool sets. It does not evaluate strategies against a baseline, establish causal
+relationships, or adapt future execution. An accepted candidate is not an
+active strategy.
 
 ## Errors and performance
 
@@ -91,8 +107,9 @@ complete traces through a SQLite `TraceStore`. Its learning documentation
 describes analyzing those traces to improve routing and skill strategies. This
 is a useful reference because it shows why ordered step-level records matter
 for later evaluation. VESPER's current request pipeline does not expose an
-equivalent event stream or verified user outcome, so this phase implements a
-small turn-level foundation instead of inventing tool/decision events. See the
+equivalent event stream or verified user outcome, so the initial learning
+rules operate only on explicitly verified labels and recorded tool sets. They
+do not establish causality or suggest ordering between tools. See the
 OpenJarvis repository at https://github.com/open-jarvis/OpenJarvis. Relevant
 source paths are `src/openjarvis/traces/collector.py` (`TraceCollector`),
 `src/openjarvis/traces/store.py` (`TraceStore`), and
@@ -105,4 +122,7 @@ conversation messages, absence of prompt/response text columns, response/task
 status independence, verified outcome validation, legacy migration,
 background capture, and worker persistence. This implementation does not
 capture tool steps, decisions, or verified outcomes from live assistant turns.
-There is no retention policy or experience-based strategy retrieval yet.
+The current deterministic rule has limited signal because live traces have no
+tool names or verified task labels. It does not yet analyze feedback text,
+identify repeated mistakes, retrieve strategies for new tasks, or evaluate
+assistant responses. There is no retention policy.

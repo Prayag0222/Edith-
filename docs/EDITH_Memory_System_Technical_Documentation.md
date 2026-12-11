@@ -134,7 +134,8 @@ in the limitations section.
   - Opens short-lived connections with a 5-second SQLite timeout, foreign
     keys enabled, a 5-second busy timeout, and `synchronous=NORMAL`.
   - Enables WAL (write-ahead logging) for connections and initializes the
-    version 4 schema, required indexes, an optional FTS5 index, and structured
+    version 8 schema, required indexes, an optional FTS5 index, experience
+    learning candidate tables, and structured
     memory relationship records
     transactionally. Existing messages are backfilled into FTS5 on creation.
   - `initialize_database()` creates tables and indexes if they do not exist.
@@ -976,6 +977,11 @@ supporting/contradictory evidence and review status, and never become
 structured facts automatically. Missing/low-confidence or unattributed
 records remain uncertain; historical/expired records remain outdated. See
 [`USER_MODEL.md`](USER_MODEL.md).
+
+The Learning Engine is documented in
+[`LEARNING_ENGINE.md`](LEARNING_ENGINE.md). Its first deterministic analysis
+rule uses only explicitly verified experience outcomes and recorded tool sets
+to create reviewable candidates. It does not change assistant behavior.
 
 Start with these files when changing memory behavior:
 

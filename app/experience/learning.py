@@ -1,0 +1,133 @@
+"""Conservative, review-gated analysis of verified experience traces."""
+
+import hashlib
+import json
+
+from app.memory.database import get_connection
+
+
+class LearningEngine:
+    """Find repeated tool patterns associated with explicit outcomes.
+
+    This first learning pass does not read unknown outcomes or raw conversation
+    text. Candidates are evidence-linked suggestions and never execute tools.
+    """
+
+    MIN_SUCCESS_TRACES = 2
+    MIN_CONFIDENCE = 0.67
+
+    def analyze(self):
+        with get_connection() as connection:
+            rows = connection.execute("""
+                SELECT id, tool_names, task_outcome, outcome_evidence
+                FROM experience_traces
+                WHERE task_outcome IN ('succeeded', 'failed')
+                  AND outcome_evidence IS NOT NULL
+                ORDER BY id
+            """).fetchall()
+
+            groups = {}
+            for row in rows:
+                try:
+                    evidence = json.loads(row["outcome_evidence"])
+                    tools = sorted(set(json.loads(row["tool_names"])))
+                except (TypeError, ValueError):
+                    continue
+                if evidence.get("verified") is not True or not evidence.get("source"):
+                    continue
+                # Empty tool selections do not describe a reusable strategy.
+                if not tools:
+                    continue
+                key = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+                groups.setdefault(key, {"tools": tools, "success": [], "failure": []})[
+                    "success" if row["task_outcome"] == "succeeded" else "failure"
+                ].append(row["id"])
+
+            candidates = []
+            for key, group in groups.items():
+                total = len(group["success"]) + len(group["failure"])
+                confidence = len(group["success"]) / total if total else 0.0
+                strategy_key = hashlib.sha256(key.encode("utf-8")).hexdigest()
+                candidate_id = connection.execute("""
+                    SELECT id FROM learning_candidates WHERE strategy_key = ?
+                """, (strategy_key,)).fetchone()
+                if candidate_id is None:
+                    if (
+                        len(group["success"]) < self.MIN_SUCCESS_TRACES
+                        or confidence < self.MIN_CONFIDENCE
+                    ):
+                        continue
+                    cursor = connection.execute("""
+                        INSERT INTO learning_candidates (
+                            strategy_key, tool_names, confidence
+                        ) VALUES (?, ?, ?)
+                    """, (strategy_key, key, confidence))
+                    candidate_id = cursor.lastrowid
+                else:
+                    candidate_id = candidate_id["id"]
+                    connection.execute("""
+                        UPDATE learning_candidates
+                        SET confidence = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE id = ? AND status = 'candidate'
+                    """, (confidence, candidate_id))
+                for trace_id in group["success"]:
+                    connection.execute("""
+                        INSERT OR IGNORE INTO learning_candidate_evidence
+                            (candidate_id, trace_id, evidence_role)
+                        VALUES (?, ?, 'supporting')
+                    """, (candidate_id, trace_id))
+                for trace_id in group["failure"]:
+                    connection.execute("""
+                        INSERT OR IGNORE INTO learning_candidate_evidence
+                            (candidate_id, trace_id, evidence_role)
+                        VALUES (?, ?, 'contradictory')
+                    """, (candidate_id, trace_id))
+                candidates.append(self._get(connection, candidate_id))
+            return candidates
+
+    def list_candidates(self, status=None):
+        with get_connection() as connection:
+            if status is None:
+                rows = connection.execute(
+                    "SELECT id FROM learning_candidates ORDER BY id"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT id FROM learning_candidates WHERE status = ? ORDER BY id",
+                    (status,),
+                ).fetchall()
+            return [self._get(connection, row["id"]) for row in rows]
+
+    def review(self, candidate_id, decision):
+        if decision not in {"accepted", "rejected"}:
+            raise ValueError("decision must be accepted or rejected")
+        with get_connection() as connection:
+            cursor = connection.execute("""
+                UPDATE learning_candidates
+                SET status = ?, reviewed_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status = 'candidate'
+            """, (decision, candidate_id))
+            if cursor.rowcount != 1:
+                raise ValueError("Unknown or already reviewed learning candidate")
+            return self._get(connection, candidate_id)
+
+    @staticmethod
+    def _get(connection, candidate_id):
+        row = connection.execute(
+            "SELECT * FROM learning_candidates WHERE id = ?", (candidate_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["tool_names"] = json.loads(result["tool_names"])
+        result["supporting_trace_ids"] = []
+        result["contradictory_trace_ids"] = []
+        links = connection.execute("""
+            SELECT trace_id, evidence_role FROM learning_candidate_evidence
+            WHERE candidate_id = ? ORDER BY trace_id
+        """, (candidate_id,)).fetchall()
+        for link in links:
+            field = "supporting_trace_ids" if link["evidence_role"] == "supporting" else "contradictory_trace_ids"
+            result[field].append(link["trace_id"])
+        return result
