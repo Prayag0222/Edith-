@@ -569,6 +569,12 @@ automatic targeted pass is logged and skipped while records remain available
 for a later pass. Worker failures surface through `wait_until_idle()` and
 `close()`.
 
+When ordinary retrieval finds multiple distinct current values for the same
+structured type/key, it includes each one and marks them `CONFLICT`. The
+response prompt directs VESPER to describe the disagreement and ask which value
+is correct. Historical and explicit `as of` retrieval still select one
+time-appropriate version.
+
 ## 10. Building memory context for the LLM
 
 `MemoryService.build_memory_context()` is the main formatting boundary. The
@@ -973,6 +979,9 @@ Start with these files when changing memory behavior:
 10. `app/memory/time_parser.py` — supported relative date queries.
 11. `app/core/behavior.py`, `identity.py`, and `assistant.py` — persona,
     language, memory-grounding rules, and handoff to the LLM.
+
+12. `scripts/evaluate_memory.py` and `tests/fixtures/memory_evaluation.json` —
+    deterministic quality metrics and the fixed evaluation dataset.
 
 When a document and the current code disagree, follow the code and update this
 guide as part of the change.

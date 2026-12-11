@@ -70,6 +70,10 @@ def _memory_terms(text: str) -> set[str]:
     }
 
 
+def _normalized_value(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
 def _estimated_tokens(text: str) -> int:
     """Conservative provider-neutral estimate; no tokenizer is shared by all providers."""
     return math.ceil(len(text.encode("utf-8")) / 3)
@@ -96,7 +100,11 @@ def _fit_context_budget(context: str) -> str:
             priority = 3
         elif line.startswith("[MATCH]"):
             priority = 2
-        elif line.startswith("- ") or line.startswith("[HISTORICAL] - "):
+        elif (
+            line.startswith("- ")
+            or line.startswith("[HISTORICAL] - ")
+            or line.startswith("[CONFLICT] - ")
+        ):
             priority = 1
         else:
             priority = 0
@@ -360,6 +368,11 @@ class MemoryService:
                     memory["type"].casefold(),
                     memory["key"].casefold(),
                 )
+                if (
+                    not historical_query
+                    and memory.get("status") == "current"
+                ):
+                    identity = (*identity, _normalized_value(memory["value"]))
                 existing = relevant.get(identity)
 
                 if existing is None or rank > existing[0]:
@@ -368,8 +381,34 @@ class MemoryService:
                         candidate["retrieval_temporal_status"] = "historical"
                     relevant[identity] = (rank, candidate)
 
+        identity_counts = {}
+        for _, memory in relevant.values():
+            if memory.get("status") == "current":
+                identity = (
+                    memory["type"].casefold(),
+                    memory["key"].casefold(),
+                )
+                identity_counts[identity] = identity_counts.get(identity, 0) + 1
+
         ordered = sorted(
-            relevant.values(),
+            (
+                (
+                    rank,
+                    {
+                        **memory,
+                        **(
+                            {"retrieval_conflict": True}
+                            if memory.get("status") == "current"
+                            and identity_counts.get((
+                                memory["type"].casefold(),
+                                memory["key"].casefold(),
+                            ), 0) > 1
+                            else {}
+                        ),
+                    },
+                )
+                for rank, memory in relevant.values()
+            ),
             key=lambda item: item[0],
             reverse=True,
         )
@@ -510,6 +549,8 @@ class MemoryService:
                 )
                 if memory.get("retrieval_temporal_status") == "historical":
                     line = "[HISTORICAL] " + line
+                elif memory.get("retrieval_conflict"):
+                    line = "[CONFLICT] " + line
                 metadata = []
                 if memory.get("confidence") is not None:
                     metadata.append(
