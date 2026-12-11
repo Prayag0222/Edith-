@@ -119,6 +119,43 @@ def load_recent_messages(limit: int = 10):
         connection.close()
 
 
+def search_messages_fts(query_terms, limit: int = 500):
+    """Return ranked lexical matches, or None when FTS5 is unavailable."""
+    terms = sorted({term for term in query_terms if term})
+    if not terms or limit <= 0:
+        return []
+
+    # Quote each token so user text cannot become FTS query syntax.
+    match_query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+    connection = get_connection()
+    try:
+        rows = connection.execute(
+            """
+            SELECT m.id, m.session_id, m.role, m.content, m.created_at,
+                   bm25(message_fts) AS rank
+            FROM message_fts
+            JOIN messages AS m ON m.id = message_fts.rowid
+            WHERE message_fts MATCH ?
+            ORDER BY rank ASC, m.id DESC
+            LIMIT ?
+            """,
+            (match_query, min(limit, 5000)),
+        ).fetchall()
+        return [
+            {
+                **_row_to_message(row),
+                "fts_rank": index,
+            }
+            for index, row in enumerate(rows, start=1)
+        ]
+    except sqlite3.OperationalError as error:
+        if "no such table" in str(error).casefold() or "fts5" in str(error).casefold():
+            return None
+        raise
+    finally:
+        connection.close()
+
+
 def load_unindexed_messages(limit: int = 1000):
     if not isinstance(limit, int) or limit <= 0:
         raise ValueError("Limit must be a positive integer.")
@@ -136,7 +173,7 @@ def load_unindexed_messages(limit: int = 1000):
                 FROM memory_vectors AS v
                 WHERE v.message_id = m.id
             )
-            ORDER BY m.id ASC
+            ORDER BY m.id DESC
             LIMIT ?
             """,
             (limit,),

@@ -33,7 +33,7 @@ class VesperAssistant:
             user_input
         )
 
-        conversation.add_user_message(user_input)
+        source_reference = conversation.add_user_message(user_input)
         messages = conversation.build_messages()
 
         response_parts = []
@@ -50,6 +50,7 @@ class VesperAssistant:
             conversation.process_user_memory(
                 user_input,
                 memory_manager,
+                source_reference=source_reference,
             )
 
         response = "".join(response_parts).strip()

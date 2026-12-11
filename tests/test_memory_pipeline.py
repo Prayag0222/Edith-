@@ -31,6 +31,10 @@ class MemoryPipelineTests(unittest.TestCase):
                 "key": "preferred_language",
                 "value": "Hindi",
                 "updated_at": "2026-12-08 10:00:00",
+                "confidence": 0.82,
+                "source_message_id": 41,
+                "valid_from": "2026-01-01",
+                "valid_to": "2026-12-31",
             }
         ]
         service._retrieve_memories = Mock(return_value=episodic)
@@ -41,6 +45,9 @@ class MemoryPipelineTests(unittest.TestCase):
 
         self.assertLessEqual(len(context), 6000)
         self.assertIn("preferred_language = Hindi", context)
+        self.assertIn("confidence=0.82", context)
+        self.assertIn("valid from 2026-01-01", context)
+        self.assertIn("source message #41", context)
         self.assertIn("Earlier detail 0:", context)
         self.assertIn("RELEVANT MEMORIES FROM PREVIOUS CONVERSATIONS", context)
         log_line = " ".join(captured.output)
@@ -70,7 +77,7 @@ class MemoryPipelineTests(unittest.TestCase):
             def submit_message(self, *_args):
                 pass
 
-            def submit_extraction(self, *_args):
+            def submit_extraction(self, *_args, **_kwargs):
                 pass
 
         client = OllamaClient.__new__(OllamaClient)
@@ -97,12 +104,12 @@ class MemoryPipelineTests(unittest.TestCase):
         self.assertIn("preferred_language = Hindi", system_content)
         self.assertIn("Earlier detail 0:", system_content)
         self.assertIn("Use relevant memories to answer the question directly", system_content)
-        self.assertIn("prefer the structured record", system_content)
+        self.assertIn("saved current state", system_content)
         self.assertEqual(conversation.memory_service.context_calls, 1)
         service._retrieve_memories.assert_called_once()
         service.search_structured_memories.assert_called_once()
 
-    def test_structured_preference_update_overwrites_same_key(self):
+    def test_structured_preference_update_preserves_history(self):
         uri = "file:vesper_structured_memory_test?mode=memory&cache=shared"
         anchor = sqlite3.connect(uri, uri=True)
         anchor.row_factory = sqlite3.Row
@@ -113,7 +120,13 @@ class MemoryPipelineTests(unittest.TestCase):
                 key TEXT NOT NULL,
                 value TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                importance REAL NOT NULL DEFAULT 0.5,
+                confidence REAL,
+                source_message_id INTEGER,
+                valid_from TEXT,
+                valid_to TEXT,
+                status TEXT NOT NULL DEFAULT 'current'
             )"""
         )
         anchor.commit()
@@ -143,9 +156,17 @@ class MemoryPipelineTests(unittest.TestCase):
                     "preference",
                     "preferred_language",
                 )
+                history = service.get_history(
+                    "preference",
+                    "preferred_language",
+                )
 
-            self.assertEqual(first_id, second_id)
+            self.assertNotEqual(first_id, second_id)
             self.assertEqual(current["value"], "Hindi")
+            self.assertEqual(
+                [(item["value"], item["status"]) for item in history],
+                [("English", "historical"), ("Hindi", "current")],
+            )
         finally:
             anchor.close()
 

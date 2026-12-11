@@ -36,7 +36,7 @@ updated_id = service.remember(
     "Updated structured memory",
 )
 
-assert updated_id == memory_id
+assert updated_id != memory_id
 
 matches = [
     item for item in service.get_all()
@@ -45,6 +45,13 @@ matches = [
 
 assert len(matches) == 1
 assert matches[0]["value"] == "Updated structured memory"
+history = service.get_history("project", "__edith_test_memory__")
+assert [item["value"] for item in history] == [
+    "Testing structured memory",
+    "Updated structured memory",
+]
+assert history[0]["status"] == "historical"
+assert history[1]["status"] == "current"
 
 print("Update successful. No duplicate created.")
 
@@ -56,13 +63,13 @@ found = service.find(
 )
 
 assert found is not None
-assert found["id"] == memory_id
+assert found["id"] == updated_id
 
 print("Retrieval successful.")
 
 print("\n5. Testing deletion")
 
-deleted = service.forget(memory_id)
+deleted = service.forget(updated_id)
 
 assert deleted is True
 

@@ -158,9 +158,12 @@ MEMORY RULES:
 - Memory is supporting context, not the answer itself.
 - Identify what the user is actually asking before retrieving information.
 - Use relevant memories to answer the question directly.
-- Treat KNOWN FACTS AND PREFERENCES as the current structured state. When
-  one conflicts with an older conversation excerpt, prefer the structured
-  record, which reflects the latest saved update.
+- Treat current structured-memory records as the saved current state. A line
+  marked HISTORICAL describes an earlier value and must not be presented as
+  current. For an explicit "as of" question, use only records whose validity
+  dates cover the requested date.
+- Treat confidence as an extraction estimate, not a calibrated probability.
+  Do not present uncertain or time-bounded records as timeless certainties.
 - Do not repeat identity information unless the user asks about identity.
 - When asked about previous conversations, summarize relevant historical records.
 - Distinguish known information from missing information.

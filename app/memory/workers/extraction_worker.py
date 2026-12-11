@@ -17,7 +17,7 @@ class ExtractionWorker:
             or threading.RLock()
         )
 
-    def process(self, user_message, queued_at=None):
+    def process(self, user_message, queued_at=None, source_reference=None):
         started_at = time.monotonic()
         queue_wait_ms = (
             max(0.0, started_at - queued_at) * 1000
@@ -28,6 +28,30 @@ class ExtractionWorker:
         lock_wait_ms = 0.0
         execution_started = None
 
+        source_message_id = None
+        if isinstance(source_reference, int) and not isinstance(
+            source_reference,
+            bool,
+        ):
+            source_message_id = source_reference
+        elif isinstance(source_reference, dict):
+            receipt_event = source_reference.get("event")
+            if receipt_event is not None:
+                receipt_event.wait()
+            if source_reference.get("error") is not None:
+                raise RuntimeError(
+                    "Cannot attribute extraction because source persistence failed."
+                ) from source_reference["error"]
+            source_message_id = source_reference.get("message_id")
+
+        def extract():
+            if source_message_id is None:
+                return self.memory_manager.process_message(user_message)
+            return self.memory_manager.process_message(
+                user_message,
+                source_message_id=source_message_id,
+            )
+
         background_context = getattr(self.llm_lock, "background", None)
         try:
             if callable(background_context):
@@ -37,18 +61,14 @@ class ExtractionWorker:
                             time.monotonic() - lock_wait_started
                         ) * 1000
                         execution_started = time.monotonic()
-                        result = self.memory_manager.process_message(
-                            user_message
-                        )
+                        result = extract()
             else:
                 with self.llm_lock:
                     lock_wait_ms = (
                         time.monotonic() - lock_wait_started
                     ) * 1000
                     execution_started = time.monotonic()
-                    result = self.memory_manager.process_message(
-                        user_message
-                    )
+                    result = extract()
         except Exception:
             execution_ms = (
                 (time.monotonic() - execution_started) * 1000
@@ -107,11 +127,17 @@ class ExtractionWorker:
                 if isinstance(task, dict):
                     user_message = task["message"]
                     queued_at = task.get("queued_at")
+                    source_reference = task.get("source_reference")
                 else:
                     user_message = task
                     queued_at = None
+                    source_reference = None
 
-                self.process(user_message, queued_at=queued_at)
+                self.process(
+                    user_message,
+                    queued_at=queued_at,
+                    source_reference=source_reference,
+                )
 
             except Exception as error:
                 error_callback(task, error)

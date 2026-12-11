@@ -23,19 +23,20 @@ class ConversationService:
         })
 
         if self.background_worker is None:
-            self.memory_service.store_message(
+            source_reference = self.memory_service.store_message(
                 self.session_id,
                 "user",
                 content,
             )
         else:
-            self.background_worker.submit_message(
+            source_reference = self.background_worker.submit_message(
                 self.session_id,
                 "user",
                 content,
             )
 
         self._trim_messages()
+        return source_reference
 
     def add_assistant_message(self, content: str):
         self.messages.append({
@@ -58,11 +59,25 @@ class ConversationService:
 
         self._trim_messages()
 
-    def process_user_memory(self, content: str, memory_manager):
+    def process_user_memory(
+        self,
+        content: str,
+        memory_manager,
+        source_reference=None,
+    ):
         if self.background_worker is None:
-            memory_manager.process_message(content)
+            if source_reference is None:
+                memory_manager.process_message(content)
+            else:
+                memory_manager.process_message(
+                    content,
+                    source_message_id=source_reference,
+                )
         else:
-            self.background_worker.submit_extraction(content)
+            self.background_worker.submit_extraction(
+                content,
+                source_reference=source_reference,
+            )
 
     def wait_for_persistence(self):
         if self.background_worker is not None:

@@ -33,7 +33,8 @@ LLM. Retrieval supplies evidence; the LLM still writes the answer.
 ```text
 User asks a question
         |
-        +--> find messages by meaning (embedding + lexical terms)
+        +--> find messages by meaning (embedding ranking)
+        +--> find keyword matches (SQLite FTS5 ranking, when available)
         +--> use recent records for broad "what did we discuss?" questions
         +--> find structured facts/preferences by key/value words
         |
@@ -54,7 +55,7 @@ EDITH answers from the evidence, or says no matching note was found
 
 | Earlier failure or risk | Current improvement | Why it helps |
 | --- | --- | --- |
-| A strict semantic cutoff could return nothing for a real detail. | Search combines semantic similarity with lexical overlap, then tries a bounded lexical fallback when vectors fail or return no result. | Similar concepts can still match semantically, while exact names and phrases have a word-overlap path. |
+| Semantic and keyword scores have different scales. | Independent semantic and FTS5 keyword rankings are fused with Reciprocal Rank Fusion (RRF); a bounded scan remains the fallback when FTS5 is unavailable. | The system does not treat embedding similarity and word overlap as calibrated comparable values. |
 | Broad questions such as “What did we discuss earlier?” are not really topic searches. | Recognized broad-recall phrases select a small chronological window of recent messages directly. | Recent history can be summarized without relying on an empty or vague query embedding. |
 | A structured fact was ignored because the query and fact shared only one meaningful term. | Structured matching now permits a one-term overlap and deduplicates by normalized type/key. | This improves recall and avoids repeated copies of one logical fact in context. |
 | An empty context did not tell the response model whether search ran. | The context says `MATCHES`, `NO MATCH`, or `PARTIAL`. | The model gets a clear distinction between evidence, a completed search with no candidate, and an unavailable source. |
@@ -115,7 +116,7 @@ uses the maximum:
 | Structured records read for retrieval | Latest 5,000 |
 | Structured matches returned by the service | At most 8 |
 | Message text inserted into formatted context | At most 800 characters per message |
-| Total memory-context string | At most 6,000 characters |
+| Total memory context | At most 6,000 characters and a 1,800-token provider-neutral estimate |
 | Background indexing batch | At most 1,000 messages per batch |
 | Indexed-vector in-memory cache | 5 seconds, maximum 50,000 rows |
 
@@ -128,19 +129,20 @@ in the limitations section.
 ### Storage and schema
 
 - `app/memory/database.py`
-  - Defines the SQLite database path: `data/database/edith.db`, relative to
-    the process working directory.
-  - Opens short-lived connections with a 10-second SQLite timeout, foreign
-    keys enabled, a 10-second busy timeout, and `synchronous=NORMAL`.
-  - Enables WAL (write-ahead logging) when the process first connects to each
-    database path.
+  - Uses `EDITH_DB_PATH` when set; otherwise the configured default is
+    `D:/Edith_Data/edith_memory.db`.
+  - Opens short-lived connections with a 5-second SQLite timeout, foreign
+    keys enabled, a 5-second busy timeout, and `synchronous=NORMAL`.
+  - Enables WAL (write-ahead logging) for connections and initializes the
+    version 3 schema, required indexes, and an optional FTS5 index
+    transactionally. Existing messages are backfilled into FTS5 on creation.
   - `initialize_database()` creates tables and indexes if they do not exist.
     Application startup must call it before memory operations. A store method
     does not create missing tables by itself.
 - `app/memory/message_store.py`
   - Saves and loads conversation messages.
   - Provides recent, session, time-range, single-message, neighboring-message,
-    and missing-embedding reads.
+    missing-embedding reads, and ranked FTS5 keyword search.
 - `app/memory/vector_store.py`
   - Validates embedding values, serializes them as JSON, and associates one
     vector row with each message ID.
@@ -190,7 +192,8 @@ model rather than assuming a constant is automatically applied.
 
 ## 5. SQLite data model
 
-`initialize_database()` creates three tables:
+`initialize_database()` creates three core tables and, when available, one
+optional FTS5 virtual table:
 
 ### `messages`
 
@@ -206,6 +209,15 @@ The service validates that messages have a supported role and non-empty
 content before saving. `message_store.save_message()` also validates role
 presence and content. Saving the message commits it before embedding creation,
 so a message can persist even if its embedding cannot be created or saved.
+
+### `message_fts` (optional FTS5 virtual table)
+
+The schema version 3 migration creates an external-content FTS5 index over
+`messages.content` when SQLite includes FTS5. Insert, update, and delete
+triggers keep it synchronized; initial creation rebuilds the index from
+existing messages. It is an index only: message content remains authoritative
+in `messages`. If FTS5 is unavailable, retrieval uses the bounded lexical
+scan. FTS5 support is not required for database initialization.
 
 ### `memory_vectors`
 
@@ -224,14 +236,23 @@ to replace any existing vector row for that message.
 | Column | Purpose |
 | --- | --- |
 | `id` | Integer primary key. |
-| `type` | One of `fact`, `preference`, `project`, or `person` through the service. |
+| `type` | One of `fact`, `preference`, `project`, `person`, `goal`, or `habit`. |
 | `key` | Short identity for the fact, for example `response_language`. |
 | `value` | The remembered information. |
 | `created_at` | Creation time from SQLite. |
 | `updated_at` | Last-update time from SQLite. |
+| `importance` | Extraction estimate from 0 to 1; defaults to `0.5` for legacy rows. |
+| `confidence` | Extraction confidence from 0 to 1; legacy rows remain unknown (`NULL`). |
+| `source_message_id` | Foreign key to the user message that supplied the evidence; set to null if that message is deleted. |
+| `valid_from`, `valid_to` | Optional ISO date/time boundaries explicitly supplied by the user. |
+| `status` | `current` or `historical`; current retrieval excludes historical versions. |
 
-The upsert matches normalized type/key and updates the existing value and
-`updated_at`; otherwise it inserts a new row.
+The upsert matches normalized type/key. Equivalent values update the current
+record without adding a duplicate. A changed value moves the prior current row
+to historical status and inserts a new current row. `get_history(type, key)`
+returns both current and historical versions. The migration leaves existing
+values intact, gives them the legacy importance default, and leaves confidence,
+source message, and validity dates unknown.
 
 ### Indexes created at initialization
 
@@ -254,7 +275,7 @@ and corruption errors should be investigated rather than ignored.
 The normal persistence path is:
 
 ```text
-BackgroundMemoryWorker.submit_message(...)
+BackgroundMemoryWorker.submit_message(...) -- returns a completion receipt
        |
        v
 PersistenceWorker.process(task)
@@ -288,24 +309,26 @@ The extraction path is separate from conversation-message persistence:
 User message
    |
    v
-ExtractionWorker (background task)
+PersistenceWorker commits the source message and completes its receipt
    |
    v
+ExtractionWorker waits for the receipt, then passes its message ID to
 MemoryManager.process_message()
    |
    +--> MemoryExtractor asks the configured LLM for JSON
    |
    +--> validates candidates and their fields
    |
-   +--> StructuredMemoryService.remember(type, key, value)
+   +--> StructuredMemoryService.remember(type, key, value, confidence,
+   |    importance, validity dates, source message ID)
    |
    +--> structured_store upsert commits the record
 ```
 
 The extractor is deliberately conservative. Its prompt asks for explicit,
-durable facts about the user, stable preferences, long-term projects,
-relationships, persistent choices, and durable health information. It
-explicitly rejects questions, hypothetical statements, temporary events,
+durable facts, preferences, projects, people, goals, and habits, with
+confidence and importance scores from 0 to 1 and optional explicit validity
+dates. It explicitly rejects questions, hypothetical statements, temporary events,
 inferences, and information supplied by the assistant rather than the user.
 It cannot guarantee perfect classification: an LLM can omit a valid candidate
 or return invalid JSON.
@@ -341,7 +364,8 @@ the new model; do not casually mix vectors from different models.
 
 ### Ranking a query
 
-The current ranking logic is:
+The episodic retrieval path keeps semantic and keyword evidence as separate
+ranked lists:
 
 1. Normalize the query embedding to a one-dimensional finite `float32` vector.
 2. Reject a zero-length or zero-magnitude query vector.
@@ -350,24 +374,17 @@ The current ranking logic is:
 4. Normalize each stored vector. Skip a malformed, non-finite, zero, or
    dimension-mismatched vector for similarity scoring.
 5. Compute cosine similarity for valid vectors.
-6. Compute lexical overlap between query terms and message-content terms.
-7. Combine scores:
-
-   ```text
-   ranking_score = (cosine_similarity * 0.65)
-                 + (lexical_overlap   * 0.35)
-   ```
-
-8. Keep a candidate when either its cosine similarity reaches `min_score` or
+6. Keep a semantic candidate when its cosine similarity reaches `min_score` or
    its lexical overlap is at least `0.5`.
-9. Sort by combined score, then by newer message ID for stable recency
-   preference on ties, and return no more than `top_k` (capped at 100).
+7. Retrieve a separate keyword list from FTS5 ordered by SQLite `bm25()`.
+8. Merge semantic and keyword lists by message ID using Reciprocal Rank
+   Fusion, with rank constant 60, then break ties by newer message ID.
+9. Return no more than `top_k` (capped at 100).
 
-`min_score` is not a probability and is not applied to the combined score.
-It controls the semantic side of the acceptance rule; a strong lexical match
-can still pass beneath it. Lowering `min_score` tends to increase recall and
-also risks more irrelevant matches. Raising it tends to reduce noise and can
-miss paraphrases.
+`min_score` is not a probability. It controls semantic candidate acceptance;
+a strong word-overlap candidate can still enter the semantic list beneath it.
+RRF fuses ranks rather than comparing similarity and word-overlap score scales.
+The rank constant is a smoothing parameter, not a learned relevance weight.
 
 ### Query terms and lexical fallback
 
@@ -376,21 +393,22 @@ filtered through stop-word sets. This keeps common words like “what,” “did
 and “you” from dominating word overlap. Conversation search and structured
 search have their own stop-word sets because they compare different data.
 
-The lexical fallback runs when:
-
-- query embedding generation fails;
-- vector loading/ranking raises an exception; or
-- vector ranking returns no result while meaningful query terms remain.
-
-It scans at most the latest 50,000 messages, filters to a preferred speaker
-when the query wording clearly asks what the user or assistant said, calculates
-query-term overlap, and sorts by overlap then message ID. On embedding/vector
-errors it logs a warning with the exception and uses this fallback. If the
-database read itself fails, the fallback cannot work; that error is allowed to
+FTS5 keyword search runs for meaningful query terms. It is maintained by
+message insert/update/delete triggers and backfilled at schema initialization.
+If FTS5 is unavailable, the implementation scans at most the latest 50,000
+messages, filters to a preferred speaker when the query wording clearly asks
+what the user or assistant said, calculates query-term overlap, and sorts by
+overlap then message ID. Embedding/vector errors are logged before this
+fallback is used. If the database read itself fails, the error is allowed to
 surface to the service boundary.
 
-This is a graceful degradation path, not equivalent to semantic search.
-Lexical fallback cannot reliably match synonyms or different phrasing.
+When vector search returns matches, the keyword list also includes messages
+without a stored embedding because FTS indexes message rows independently of
+vector persistence. A bounded scan of the newest 1,000 unindexed messages is
+retained as a repair fallback, and results are deduplicated by message ID.
+
+Keyword retrieval cannot reliably match synonyms or different phrasing; the
+semantic channel addresses paraphrases independently.
 
 ### Broad recent-history queries
 
@@ -427,7 +445,8 @@ Historical retrieval:
 3. Otherwise loads up to 5,000 embeddings from the same range.
 4. Creates and saves an embedding for any candidate message in the range that
    lacks one.
-5. Ranks the range candidates using the same semantic-plus-lexical formula.
+5. Ranks range candidates semantically and by lexical overlap, then fuses the
+   ranked lists with RRF.
 6. Expands the selected results with neighboring messages.
 
 Stored timestamps are UTC-style strings. The context display includes UTC
@@ -453,35 +472,49 @@ chronologically.
 
 ## 9. Structured memory in detail
 
-The extractor permits these exact memory types:
+The extractor and structured service permit these memory types:
 
 - `fact`
 - `preference`
 - `project`
 - `person`
+- `goal`
+- `habit`
 
 The structured service trims the type, key, and value; lowercases the type;
 checks the type against the allowed set; and rejects an empty key or value.
-The store upserts by normalized type/key, so extracting the same key again
-updates the value rather than creating another row.
+It validates confidence and importance as finite numbers from 0 to 1, validates
+the optional source message ID, and accepts validity dates only as ISO date/time
+strings. Relative dates are not guessed by the extractor.
 
-Retrieval is lexical rather than embedding-based:
+The store upserts by normalized type/key. A normalized duplicate value updates
+the current row and raises its confidence/importance only when new evidence is
+stronger. A different value marks prior current rows historical and inserts a
+new current version. This preserves the old value and its source link, but it
+does not establish which contradictory claim is objectively true. Confidence
+is an LLM estimate, not a calibrated probability. Current retrieval returns
+only current rows; `get_history(type, key)` exposes the full version sequence.
+
+Retrieval is exact-key and keyword based rather than embedding-based:
 
 1. Normalize query words and remove stop words.
-2. Load at most 5,000 latest structured records.
+2. Load at most 5,000 current structured records.
 3. Normalize words from each record's key and value.
-4. Count the words shared by query and record.
+4. Prefer a full normalized key phrase match, then an exact value phrase,
+   current status for ordinary queries, key overlap, and total overlap.
 5. Keep records with one or more matching words.
-6. Deduplicate repeated normalized `(type, key)` identities, keeping the
-   highest match-count / latest-update candidate.
-7. Return at most eight records.
+6. For historical language (`used to`, `previously`, `formerly`, `before`, or
+   `in the past`), include and prefer relevant historical versions. An
+   `as of YYYY-MM-DD` query returns only records with explicit validity dates
+   covering that date.
+7. Deduplicate normalized `(type, key)` identities and sort by the preference
+   above, followed by update time and ID.
+8. Return at most eight records.
 
-This one-word overlap is intentionally more recall-friendly than the earlier
-two-word rule. It can still miss a fact whose key and value use unrelated
-vocabulary, and it can return a weak match for a very common word. For better
-precision, improve key/value naming or add a carefully evaluated semantic
-structured-memory path rather than silently increasing the minimum match
-count.
+This matching still depends on shared vocabulary. It can miss a fact whose
+key and value use unrelated words, and weak common-word matches remain
+possible. Historical rows without validity dates can answer a past-oriented
+query, but cannot safely be selected for an `as of` date.
 
 The extractor is also instructed to remember explicit long-term
 response-language preferences and durable health notes without inferring
@@ -509,9 +542,9 @@ public `get_context()` method delegates to it.
    - `MEMORY LOOKUP: PARTIAL` if no match was returned but at least one source
      could not be checked.
 6. Adds structured facts first, then dated or semantic conversation lines.
-7. Truncates overly long message content, then enforces the overall
-   6,000-character ceiling. Structured entries are bounded and prioritized so
-   long episodic context does not push durable facts past the limit.
+7. Truncates overly long message content, then selects complete lines under a
+   6,000-character ceiling and a 1,800-token estimate. Structured entries
+   appear before episodic records, so they receive priority within the bound.
 8. Logs retrieved and injected counts, sources, query-token count, and time.
 
 If one source fails but the other has results, the context includes the
@@ -526,7 +559,7 @@ Example shape:
 ```text
 MEMORY LOOKUP: MATCHES
 
-KNOWN FACTS AND PREFERENCES
+STRUCTURED MEMORY RECORDS
 - preference: response_language = English (updated 2026-11-20 09:00:00 UTC)
 
 RELEVANT MEMORIES FROM PREVIOUS CONVERSATIONS
@@ -537,10 +570,10 @@ CONTEXT means surrounding conversation.
 ```
 
 The actual text depends on the query and retrieved records. Messages longer
-than 800 characters are clipped and marked. If the combined text exceeds
-6,000 characters, it is cut at a newline where possible and receives a
-truncation marker. The ceiling is in **characters**, not model tokens; token
-counts vary by language and content.
+than 800 characters are clipped and marked. Historical structured rows are
+marked `HISTORICAL`. Context selection preserves complete lines and adds a
+shortening marker when either bound is reached. The token count is a
+provider-neutral estimate based on UTF-8 bytes, not an exact model tokenizer.
 
 ### Why explicit status matters
 
@@ -549,9 +582,11 @@ search, or invent an answer to satisfy the user. The status instructs it to
 answer from retrieved evidence, acknowledge a checked no-match plainly, and
 avoid unsupported claims. If a memory source failed, `PARTIAL` makes that
 difference explicit. When structured facts conflict with older episodic
-messages, the system prompt tells the model to prefer the latest structured
-record. Repeated upserts for the same type/key update that record in place;
-legacy duplicate rows with tied timestamps are ranked by the newest row ID.
+messages, the system prompt tells the model to prefer the current structured
+record. Confidence and explicit validity boundaries are included when known.
+Changed values create a historical version instead of replacing the old row;
+the extraction confidence is an estimate and does not resolve which assertion
+is objectively correct.
 
 The status is guidance, not enforcement. The model can still produce an
 incorrect answer. Test the final model output as well as the context.
@@ -717,8 +752,8 @@ details, or credentials.
 9. **One-second timestamps:** `message_store` writes timestamps to second
    precision. IDs provide the deterministic order when multiple records share
    a timestamp.
-10. **Character limit is not a token limit:** a 6,000-character context may
-    consume different numbers of tokens depending on its language and text.
+10. **Token budgeting is approximate:** the 1,800-token limit uses a
+    provider-neutral UTF-8 byte estimate, not the active model tokenizer.
 11. **Context is not an answer:** the response model can ignore or misread
     correct evidence. Verify both the context and final answer.
 12. **No automatic model download:** the embedding model uses local-only
@@ -752,7 +787,7 @@ details, or credentials.
 3. Check extraction request/JSON warnings and worker errors.
 4. Check `structured_memories` for a suitable type, key, and value.
 5. Try query terms that overlap the stored key/value.
-6. Confirm the structured match appears in `KNOWN FACTS AND PREFERENCES`.
+6. Confirm the structured match appears in `STRUCTURED MEMORY RECORDS`.
 7. Confirm whether the selected value is current; upsert replaces the same
    type/key's previous value.
 
@@ -814,6 +849,11 @@ measure retrieval.
 ### Minimum useful regression cases
 
 - A paraphrase retrieves a seeded message through semantic similarity.
+- Semantic and exact-keyword candidate lists fuse without either channel
+  crowding the other out on the fixed RRF ranking fixture.
+- FTS inserts, updates, and deletes remain aligned with message rows.
+- Historical structured queries select prior versions; `as of` queries exclude
+  undated/out-of-range records, and expired/future records do not look current.
 - A query with overlapping distinctive words retrieves it through lexical
   fallback after vector search is forced to return no results.
 - Simulated embedding/vector failure uses fallback and logs the failure.
@@ -823,7 +863,8 @@ measure retrieval.
   a relevant record.
 - Context includes `MATCHES`, `NO MATCH`, or `PARTIAL` correctly for each
   source outcome.
-- Context never exceeds 6,000 characters and clips long message content.
+- Context stays within the 6,000-character and estimated 1,800-token bounds
+  and clips long message content.
 - A missing embedding can be backfilled by batched indexing.
 
 ## 17. A reliable mental model
