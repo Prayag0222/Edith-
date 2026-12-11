@@ -279,7 +279,7 @@ class KnowledgeEngineTests(unittest.TestCase):
 
         initialize_database()
         with get_connection() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 12)
             tables = {
                 row["name"] for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"

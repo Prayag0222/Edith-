@@ -134,9 +134,9 @@ in the limitations section.
   - Opens short-lived connections with a 5-second SQLite timeout, foreign
     keys enabled, a 5-second busy timeout, and `synchronous=NORMAL`.
   - Enables WAL (write-ahead logging) for connections and initializes the
-    version 10 schema, required indexes, optional FTS5 indexes, experience
-    learning, external knowledge, and strategy evaluation tables, plus
-    structured memory relationships
+    version 12 schema, required indexes, optional FTS5 indexes, experience,
+    knowledge, strategy evaluation, and planning tables, plus structured
+    memory relationships
     transactionally. Existing messages are backfilled into FTS5 on creation.
   - `initialize_database()` creates tables and indexes if they do not exist.
     Application startup must call it before memory operations. A store method
@@ -992,6 +992,14 @@ memories; only explicit, chunk-cited links connect them.
 Versioned retrieval experiments are documented in
 [`ADAPTIVE_REASONING.md`](ADAPTIVE_REASONING.md). Evaluated or approved
 profiles are not applied to production retrieval.
+
+Goal tracking and transparent decision comparisons are documented in
+[`PLANNING_AND_DECISION_ENGINE.md`](PLANNING_AND_DECISION_ENGINE.md). Planning
+records preserve goal proposals until explicit user approval, retain task
+status history and evidence references, and preserve previous plans during
+approved replanning. Completion requires task-linked evidence; evidence
+references are provenance pointers and are not automatically verified by the
+planning service. Planning does not execute tasks or alter assistant behavior.
 
 Start with these files when changing memory behavior:
 

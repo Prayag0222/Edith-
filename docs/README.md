@@ -24,6 +24,9 @@ a document and the checked-out code differ.
 - [Adaptive Reasoning](./ADAPTIVE_REASONING.md)
   Versioned and offline-evaluated retrieval experiments with explicit review
   and no production activation.
+- [Planning and Decision Engine](./PLANNING_AND_DECISION_ENGINE.md)
+  Explicit goal plans, task dependencies, blockers, evidence links, and
+  transparent option comparisons.
 - [Native OpenWakeWord System Guide](./WAKE_WORD_SYSTEM.md)
   Offline wake-word architecture, audio framing, model configuration, tuning,
   standalone testing, and troubleshooting.
