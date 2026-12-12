@@ -8,12 +8,15 @@ import urllib.request
 from contextlib import contextmanager
 
 from app.core.config import settings
-from app.core.identity import VESPER_IDENTITY
-from app.core.behavior import VESPER_BEHAVIOR
+from app.core.personality import PersonalityManager
+from app.llm.model_manager import ModelManager, get_manager
 from llm.online_client import OnlineLLMClient
 from app.tools.registry import get_tool_schemas, execute_tool
 from app.tools.orchestrator import ToolOrchestrator
 from app.tools.registry import registry, orchestrator
+
+personality = PersonalityManager()
+model_manager = get_manager()
 
 
 logger = logging.getLogger(__name__)
@@ -144,6 +147,7 @@ class OllamaClient:
 
         identity = self.edith.get_identity()
         self_description = self.edith.get_self_description()
+        runtime_context_str = model_manager.state.runtime_context()
 
         if memory_context.strip():
             memory_section = f"""
@@ -181,31 +185,14 @@ No memory context was provided for this request.
 Do not claim to have retrieved memories or invent past conversations.
 """
 
-        system_message = f"""
-{VESPER_IDENTITY}
-
-CURRENT IDENTITY
-Name: {identity["name"]}
-Creator: {identity["creator"]}
-Administrator: {identity["administrator"]}
-
+        system_message = personality.build_system_prompt(
+            f"Name: {identity['name']}\nCreator: {identity['creator']}\nAdministrator: {identity['administrator']}",
+            memory_section,
+            runtime_context_str
+        )
+        system_message += f"""
 SELF-DESCRIPTION
 {self_description}
-
-{memory_section}
-
-COMMUNICATION RULES
-
-- Speak directly to Prayag.
-- Refer to yourself as "I", "me", or "my".
-- Refer to Prayag as "you" or "your".
-- Never confuse your identity with Prayag's identity.
-- Do not claim an action was completed unless it was actually executed.
-- Respond naturally, clearly, and directly in 2 to 3 concise sentences unless asked for detail.
-- If Prayag speaks Hindi or Hinglish, reply in natural conversational Hindi (Devanagari) while keeping technical words such as Python, VS Code, GPU, and system in English script.
-- NEVER use emojis, emoticons, asterisks, bullet points, or markdown symbols because your responses are spoken aloud by a voice synthesizer.
-
-{VESPER_BEHAVIOR}
 """
 
         formatted_messages = [dict(msg) for msg in messages]
@@ -369,10 +356,49 @@ COMMUNICATION RULES
                     browser_action_executed = True
             return executed_tool_results[key]
 
-        if (
-            settings.HYBRID_ONLINE_ENABLED
-            and self.online_client.is_configured()
-        ):
+        # ----------------------------------------------------------
+        # CONVERSATIONAL MODEL MANAGEMENT
+        #
+        # Intercept switch/availability queries before any generation.
+        # These are handled deterministically, never sent to the LLM.
+        # ----------------------------------------------------------
+        if not is_memory_extraction and task == "response":
+            query_lower = latest_user_query.strip().lower()
+            if any(phrase in query_lower for phrase in [
+                "switch to", "change to", "use groq", "use gemini",
+                "use local", "go back to", "return to", "previous model",
+                "what models are available", "which models", "list models",
+                "available models", "model am i", "current model",
+                "active model", "which model",
+            ]):
+                if any(w in query_lower for w in [
+                    "available", "list", "which models", "model am i",
+                    "current model", "active model", "which model",
+                ]):
+                    yield model_manager.describe_available()
+                    return
+                if "previous" in query_lower or "go back" in query_lower or "return to" in query_lower:
+                    result = model_manager.switch_previous()
+                else:
+                    result = model_manager.switch(latest_user_query)
+                yield result["message"]
+                return
+
+        # ----------------------------------------------------------
+        # EXPLICIT PROVIDER ROUTING
+        #
+        # The active model decides where this request goes. There is no
+        # automatic fallback: if the active provider fails, VESPER reports
+        # the failure and waits for an explicit user decision.
+        # ----------------------------------------------------------
+        active = model_manager.state.active
+        active_provider = active.provider if active else "ollama"
+        active_model = active.model if active else self.model
+
+        if request_state is not None:
+            request_state["model"] = active_model
+
+        if active_provider in {"groq", "gemini"}:
             if request_state is not None:
                 request_state["online_attempted"] = True
             online_received = False
@@ -385,29 +411,49 @@ COMMUNICATION RULES
                     ),
                     task=task,
                     request_state=request_state,
+                    provider=active_provider,
                 ):
                     if chunk:
                         online_received = True
                         yield chunk
+                if online_received:
+                    logger.info(
+                        "Explicit provider route completed: %s (%s)",
+                        active_provider,
+                        active_model,
+                    )
+                    return
             except Exception as exc:
                 if online_received:
                     logger.warning(
-                        "Online LLM stream failed after output started; "
+                        "%s stream failed after output started; "
                         "using received output only: %s",
+                        active_provider,
                         exc,
                     )
                     return
+                # NO AUTOMATIC FALLBACK. Report and stop.
                 logger.warning(
-                    "Online LLM unavailable before output; falling back to Ollama: %s",
+                    "Active provider %s (%s) failed before any output; "
+                    "no fallback performed: %s",
+                    active_provider,
+                    active_model,
                     exc,
                 )
-            else:
-                if online_received:
-                    logger.info("Ollama fallback skipped; online LLM completed")
-                    return
+                if request_state is not None:
+                    request_state["fallback"] = False
+                yield (
+                    f"I can't reach {active_provider} ({active_model}) right now, "
+                    "so I've stayed on it rather than switching models without "
+                    "your say-so. Say 'switch to the local model' or ask me "
+                    "which models are available."
+                )
+                return
+            yield "The online provider returned no output."
+            return
 
         data = {
-            "model": self.model,
+            "model": active_model,
             "messages": chat_messages,
             "stream": True,
             "keep_alive": self.keep_alive,
@@ -548,7 +594,7 @@ COMMUNICATION RULES
                     ),
                 })
                 follow_up = {
-                    "model": self.model,
+                    "model": active_model,
                     "messages": chat_messages,
                     "stream": True,
                     "keep_alive": self.keep_alive,

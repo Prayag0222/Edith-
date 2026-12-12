@@ -14,6 +14,8 @@ from app.core.commands import (
 )
 from app.core.config import Settings
 from app.core.lifecycle import ApplicationLifecycle, SingleInstanceGuard
+from app.core.personality import PersonalityManager
+from app.llm.model_manager import get_manager
 from app.ui.system_tray import EdithSystemTray
 from app.llm.client import OllamaClient
 from app.conversation.service import ConversationService
@@ -496,8 +498,9 @@ def main():
         cleanup.callback(instance_guard.close)
 
         edith = EdithAssistant()
-
+        model_manager = get_manager()
         llm = OllamaClient(edith)
+        personality = PersonalityManager()
 
         voice = VoiceEngine()
         cleanup.callback(voice.close)
@@ -569,6 +572,9 @@ def main():
         # STARTUP STATUS
         # ----------------------------------------------
 
+        greeting = personality.get_startup_greeting()
+        print(f"VESPER startup greeting: {greeting}")
+
         if llm.is_available():
 
             print("VESPER is ready — Local AI: Online\n")
@@ -602,7 +608,7 @@ def main():
                 lifecycle,
                 desktop,
                 tray,
-                Settings.STARTUP_GREETING,
+                greeting,
                 greeting_played,
                 request_shutdown,
             ),

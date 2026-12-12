@@ -290,12 +290,26 @@ class OnlineLLMClient:
         *,
         task: str = "response",
         request_state: dict | None = None,
+        provider: str | None = None,
     ):
+        """Stream a response from an online provider.
+
+        `provider` pins a single backend ("groq" or "gemini"). This is how the
+        explicit model switch expresses "use this provider and nothing else":
+        no ordering, no fallback to the other online provider, and no Ollama.
+        """
+
         prompt_length = sum(
             len(str(message.get("content", "")))
             for message in messages
         )
         providers = self._provider_order(prompt_length)
+        if provider:
+            providers = [p for p in providers if p == provider]
+            if not providers:
+                raise RuntimeError(
+                    f"Requested online provider '{provider}' is not configured"
+                )
         if not providers:
             raise RuntimeError("Online LLM is not configured")
 
