@@ -1,14 +1,17 @@
 from app.core.personality.identity import VESPER_IDENTITY
+from app.core.runtime_state import runtime_state
 from datetime import datetime, timezone
 import time
 
 
 class VesperAssistant:
-    def __init__(self):
+    def __init__(self, extension_manager=None, capability_engine=None):
         self.name = "VESPER"
         self.creator = "Prayag"
         self.administrator = "Prayag"
         self.identity = VESPER_IDENTITY
+        self.extension_manager = extension_manager
+        self.capability_engine = capability_engine
 
     def get_identity(self):
         return {
@@ -19,12 +22,21 @@ class VesperAssistant:
 
     def get_self_description(self):
         # Dynamically include active model info in self-description.
-        from app.core.runtime_state import runtime_state
         return (
             f"I am {self.name}, a personal AI assistant"
             f" powered by {runtime_state.active_model()}."
             f" I was created and administered by {self.creator}."
         )
+
+    def get_runtime_info(self) -> dict:
+        """Structured runtime view from the authoritative state manager."""
+        return runtime_state.describe()
+
+    def check_capability(self, capability: str) -> bool:
+        """Check if VESPER has the requested capability."""
+        if self.capability_engine:
+            return self.capability_engine.check_capability_exists(capability)
+        return False
 
     def respond_stream(
         self,

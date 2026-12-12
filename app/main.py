@@ -4,6 +4,7 @@ import threading
 import logging
 import time
 from contextlib import ExitStack
+from pathlib import Path
 
 import webview
 
@@ -20,9 +21,12 @@ from app.ui.system_tray import EdithSystemTray
 from app.llm.client import OllamaClient
 from app.conversation.service import ConversationService
 from app.core.assistant import EdithAssistant
+from app.extensions.registry.manager import ExtensionManager
+from app.extensions.registry.capability_engine import CapabilityDiscoveryEngine
 from app.memory.service import MemoryService
 from app.memory.manager import MemoryManager
 from app.memory.workers.worker_manager import BackgroundMemoryWorker
+from app.tools.registry import registry as tool_registry
 
 from app.voice.tts import SpeechChunk, TextToSpeech
 from app.voice_v2.engine import VoiceEngine
@@ -497,7 +501,23 @@ def main():
     with ExitStack() as cleanup:
         cleanup.callback(instance_guard.close)
 
-        edith = EdithAssistant()
+        extension_manager = ExtensionManager(
+            str(Path(__file__).resolve().parent / "extensions"),
+            str(
+                Path(Settings.EDITH_DB_PATH).parent
+                / "extension_registry.json"
+            ),
+        )
+
+        capability_engine = CapabilityDiscoveryEngine(
+            tool_registry,
+            extension_manager,
+        )
+
+        edith = EdithAssistant(
+            extension_manager=extension_manager,
+            capability_engine=capability_engine,
+        )
         model_manager = get_manager()
         memory = MemoryService()
         llm = OllamaClient(edith, memory_service=memory)
