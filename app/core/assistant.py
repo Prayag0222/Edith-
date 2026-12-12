@@ -1,4 +1,4 @@
-from app.core.identity import VESPER_IDENTITY
+from app.core.personality.identity import VESPER_IDENTITY
 from datetime import datetime, timezone
 import time
 
@@ -18,8 +18,11 @@ class VesperAssistant:
         }
 
     def get_self_description(self):
+        # Dynamically include active model info in self-description.
+        from app.core.runtime_state import runtime_state
         return (
-            f"I am {self.name}, a personal AI assistant."
+            f"I am {self.name}, a personal AI assistant"
+            f" powered by {runtime_state.active_model()}."
             f" I was created and administered by {self.creator}."
         )
 

@@ -282,13 +282,22 @@ class MemoryExtractor:
                 )
             else:
                 response = self.ollama_client.generate(messages=messages)
-        except Exception:
-            logger.exception("[MEMORY] Extraction request failed")
-            raise
+        except Exception as e:
+            logger.error("[MEMORY] Extraction request failed with exception: %s", e)
+            return {"memories": [], "error": "provider_failure"}
 
         try:
             # Clean up response: remove markdown code fences and trim whitespace
+            if not isinstance(response, str):
+                logger.warning("[MEMORY] Provider returned non-string response type: %s", type(response))
+                return {"memories": [], "error": "invalid_format"}
+
             cleaned_response = self._clean_json_response(response)
+
+            # Check if response looks like a provider error message instead of JSON
+            if not cleaned_response.startswith("{"):
+                logger.warning("[MEMORY] Received non-JSON response from provider: %s", cleaned_response[:100])
+                return {"memories": [], "error": "invalid_format"}
 
             result = json.loads(cleaned_response)
 
@@ -353,9 +362,10 @@ class MemoryExtractor:
             }
 
         except json.JSONDecodeError as error:
+            response_str = response if isinstance(response, str) else str(response)
             logger.warning(
                 "[MEMORY] Extraction returned malformed JSON | response=%s",
-                response[:200] if len(response) > 200 else response
+                response_str[:200] if len(response_str) > 200 else response_str
             )
             raise ValueError("Extraction response was not valid JSON") from error
 

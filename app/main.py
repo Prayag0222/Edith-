@@ -14,6 +14,8 @@ from app.core.commands import (
 )
 from app.core.config import Settings
 from app.core.lifecycle import ApplicationLifecycle, SingleInstanceGuard
+from app.core.personality.manager import PersonalityManager
+from app.llm.model_manager import get_manager
 from app.ui.system_tray import EdithSystemTray
 from app.llm.client import OllamaClient
 from app.conversation.service import ConversationService
@@ -496,16 +498,10 @@ def main():
         cleanup.callback(instance_guard.close)
 
         edith = EdithAssistant()
-
-        llm = OllamaClient(edith)
-
-        voice = VoiceEngine()
-        cleanup.callback(voice.close)
-
-        tts = TextToSpeech()
-        cleanup.callback(tts.close)
-
+        model_manager = get_manager()
         memory = MemoryService()
+        llm = OllamaClient(edith, memory_service=memory)
+        personality = PersonalityManager(structured_memory_service=memory.structured_memory)
 
         memory_manager = MemoryManager(
             llm,
@@ -536,6 +532,13 @@ def main():
         def update_tray_status(mode):
             if tray is not None:
                 tray.set_status(mode)
+
+        tts = TextToSpeech()
+        cleanup.callback(tts.close)
+
+        # Initialize voice early so lifecycle can use voice.hibernate
+        voice = VoiceEngine()
+        cleanup.callback(voice.close)
 
         lifecycle = ApplicationLifecycle(
             Settings.HIBERNATE_AFTER_SECONDS,
@@ -568,6 +571,9 @@ def main():
         # ----------------------------------------------
         # STARTUP STATUS
         # ----------------------------------------------
+
+        greeting = personality.get_startup_greeting()
+        print(f"VESPER startup greeting: {greeting}")
 
         if llm.is_available():
 
@@ -602,7 +608,7 @@ def main():
                 lifecycle,
                 desktop,
                 tray,
-                Settings.STARTUP_GREETING,
+                greeting,
                 greeting_played,
                 request_shutdown,
             ),
