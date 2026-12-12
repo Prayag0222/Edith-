@@ -15,7 +15,6 @@ from app.tools.registry import get_tool_schemas, execute_tool
 from app.tools.orchestrator import ToolOrchestrator
 from app.tools.registry import registry, orchestrator
 
-personality = PersonalityManager()
 model_manager = get_manager()
 
 
@@ -106,7 +105,7 @@ class PriorityRequestLock:
 
 
 class OllamaClient:
-    def __init__(self, edith, model: str | None = None):
+    def __init__(self, edith, model: str | None = None, memory_service=None):
         self.edith = edith
         self.model = model or settings.OLLAMA_MODEL
         self.keep_alive = settings.OLLAMA_KEEP_ALIVE
@@ -114,6 +113,7 @@ class OllamaClient:
         self.request_lock = PriorityRequestLock()
         self._request_local = threading.local()
         self.online_client = OnlineLLMClient()
+        self.memory_service = memory_service
 
     def is_available(self) -> bool:
         url = f"{self.base_url}/api/tags"
@@ -184,6 +184,14 @@ AVAILABLE MEMORY CONTEXT
 No memory context was provided for this request.
 Do not claim to have retrieved memories or invent past conversations.
 """
+
+        # Get structured_memory from memory_service for humour preferences
+        structured_memory = (
+            self.memory_service.structured_memory
+            if self.memory_service
+            else None
+        )
+        personality = PersonalityManager(structured_memory_service=structured_memory)
 
         system_message = personality.build_system_prompt(
             f"Name: {identity['name']}\nCreator: {identity['creator']}\nAdministrator: {identity['administrator']}",

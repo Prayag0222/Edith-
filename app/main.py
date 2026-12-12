@@ -499,8 +499,8 @@ def main():
 
         edith = EdithAssistant()
         model_manager = get_manager()
-        llm = OllamaClient(edith)
         memory = MemoryService()
+        llm = OllamaClient(edith, memory_service=memory)
         personality = PersonalityManager(structured_memory_service=memory.structured_memory)
 
         memory_manager = MemoryManager(
@@ -532,6 +532,13 @@ def main():
         def update_tray_status(mode):
             if tray is not None:
                 tray.set_status(mode)
+
+        tts = TextToSpeech()
+        cleanup.callback(tts.close)
+
+        # Initialize voice early so lifecycle can use voice.hibernate
+        voice = VoiceEngine()
+        cleanup.callback(voice.close)
 
         lifecycle = ApplicationLifecycle(
             Settings.HIBERNATE_AFTER_SECONDS,
