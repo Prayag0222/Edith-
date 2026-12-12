@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import re
 from datetime import datetime, timezone
 
 
@@ -286,7 +287,10 @@ class MemoryExtractor:
             raise
 
         try:
-            result = json.loads(response)
+            # Clean up response: remove markdown code fences and trim whitespace
+            cleaned_response = self._clean_json_response(response)
+
+            result = json.loads(cleaned_response)
 
             if not isinstance(result, dict):
                 logger.warning(
@@ -294,9 +298,10 @@ class MemoryExtractor:
                 )
                 raise ValueError("Extraction response must be a JSON object")
 
-            if set(result) != {"memories"}:
+            # Relaxed validation: allow extra fields in response but require memories
+            if "memories" not in result:
                 raise ValueError(
-                    "Extraction response must contain only the memories field"
+                    "Extraction response must contain a memories field"
                 )
 
             memories = result.get("memories")
@@ -310,78 +315,38 @@ class MemoryExtractor:
                 )
 
             valid_memories = []
+            rejected_count = 0
 
             for memory in memories:
                 if not isinstance(memory, dict):
                     logger.warning(
                         "[MEMORY] Extraction candidate skipped: expected an object"
                     )
+                    rejected_count += 1
                     continue
 
-                memory_type = memory.get("type")
-                key = memory.get("key")
-                value = memory.get("value")
-
-                if isinstance(memory_type, str):
-                    memory_type = memory_type.strip().lower()
-
-                if memory_type not in {
-                    "fact",
-                    "preference",
-                    "project",
-                    "person",
-                    "goal",
-                    "habit",
-                }:
+                # Per-candidate validation: isolate failures to individual memories
+                try:
+                    validated_memory = self._validate_memory_candidate(memory)
+                    if validated_memory is not None:
+                        valid_memories.append(validated_memory)
+                    else:
+                        rejected_count += 1
+                except ValueError as error:
                     logger.warning(
-                        "[MEMORY] Extraction candidate skipped: unsupported type"
+                        "[MEMORY] Extraction candidate rejected: %s | candidate=%s",
+                        str(error),
+                        memory
                     )
+                    rejected_count += 1
                     continue
 
-                if not isinstance(key, str) or not key.strip():
-                    logger.warning(
-                        "[MEMORY] Extraction candidate skipped: invalid key"
-                    )
-                    continue
-
-                if not isinstance(value, str) or not value.strip():
-                    logger.warning(
-                        "[MEMORY] Extraction candidate skipped: invalid value"
-                    )
-                    continue
-
-                confidence = self._score(
-                    memory.get("confidence"),
-                    optional=True,
+            if rejected_count > 0:
+                logger.info(
+                    "[MEMORY] Extraction completed: %d valid, %d rejected candidates",
+                    len(valid_memories),
+                    rejected_count
                 )
-                importance = self._score(memory.get("importance", 0.5))
-                valid_from = self._temporal_value(
-                    memory.get("valid_from"),
-                    "valid_from",
-                )
-                valid_to = self._temporal_value(
-                    memory.get("valid_to"),
-                    "valid_to",
-                )
-                if (
-                    valid_from
-                    and valid_to
-                    and self._parse_temporal_value(valid_to)
-                    < self._parse_temporal_value(valid_from)
-                ):
-                    raise ValueError(
-                        "Extraction valid_to precedes valid_from"
-                    )
-
-                valid_memories.append({
-                    "type": memory_type,
-                    "key": key.strip(),
-                    "value": value.strip(),
-                    "confidence": confidence,
-                    "importance": importance,
-                    "valid_from": valid_from,
-                    "valid_to": valid_to,
-                })
 
             return {
                 "memories": valid_memories,
@@ -389,9 +354,90 @@ class MemoryExtractor:
 
         except json.JSONDecodeError as error:
             logger.warning(
-                "[MEMORY] Extraction returned malformed JSON"
+                "[MEMORY] Extraction returned malformed JSON | response=%s",
+                response[:200] if len(response) > 200 else response
             )
             raise ValueError("Extraction response was not valid JSON") from error
+
+    @staticmethod
+    def _clean_json_response(response: str) -> str:
+        """Clean LLM response to extract JSON from markdown or other formatting."""
+        if not isinstance(response, str):
+            raise ValueError("Response must be a string")
+
+        # Remove markdown code fences (```json ... ``` or ``` ... ```)
+        cleaned = re.sub(r'^```(?:json)?\s*\n?', '', response.strip())
+        cleaned = re.sub(r'\n?```\s*$', '', cleaned.strip())
+
+        # Remove leading/trailing whitespace
+        cleaned = cleaned.strip()
+
+        return cleaned
+
+    def _validate_memory_candidate(self, memory: dict) -> dict | None:
+        """
+        Validate a single memory candidate independently.
+
+        Returns validated memory dict or None if candidate should be skipped.
+        Raises ValueError for invalid candidates that should be rejected.
+        """
+        memory_type = memory.get("type")
+        key = memory.get("key")
+        value = memory.get("value")
+
+        if isinstance(memory_type, str):
+            memory_type = memory_type.strip().lower()
+
+        if memory_type not in {
+            "fact",
+            "preference",
+            "project",
+            "person",
+            "goal",
+            "habit",
+        }:
+            raise ValueError(f"Unsupported type: {memory_type}")
+
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("Invalid key")
+
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Invalid value")
+
+        # Validate scores - these should be per-candidate errors
+        confidence = self._score(
+            memory.get("confidence"),
+            optional=True,
+        )
+        importance = self._score(memory.get("importance", 0.5))
+
+        # Validate temporal values - these should be per-candidate errors
+        valid_from = self._temporal_value(
+            memory.get("valid_from"),
+            "valid_from",
+        )
+        valid_to = self._temporal_value(
+            memory.get("valid_to"),
+            "valid_to",
+        )
+
+        if (
+            valid_from
+            and valid_to
+            and self._parse_temporal_value(valid_to)
+            < self._parse_temporal_value(valid_from)
+        ):
+            raise ValueError("valid_to precedes valid_from")
+
+        return {
+            "type": memory_type,
+            "key": key.strip(),
+            "value": value.strip(),
+            "confidence": confidence,
+            "importance": importance,
+            "valid_from": valid_from,
+            "valid_to": valid_to,
+        }
 
     @staticmethod
     def _score(value, optional=False):

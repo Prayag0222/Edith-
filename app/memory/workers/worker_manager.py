@@ -158,6 +158,17 @@ class BackgroundMemoryWorker:
         if not errors:
             return
 
+        # Log all errors before raising the first one to avoid masking.
+        for item in errors:
+            task = item.get("task")
+            error = item.get("error")
+            logger.error(
+                "[MEMORY] %s historical failure | task=%s | error=%s",
+                worker_name,
+                task,
+                error,
+            )
+
         details = [
             str(item["error"])
             for item in errors
@@ -364,17 +375,17 @@ class BackgroundMemoryWorker:
         ):
             raise TimeoutError("Memory maintenance worker did not stop")
 
-        self._raise_errors(
-            self.persistence_errors,
-            "Persistence worker",
-        )
-
-        self._raise_errors(
-            self.extraction_errors,
-            "Extraction worker",
-        )
-
-        self._raise_errors(
-            self.maintenance_errors,
-            "Memory maintenance worker",
-        )
+        # Historical task errors are logged, not allowed to fail a clean shutdown.
+        for error_list, worker_name in (
+            (self.persistence_errors, "Persistence worker"),
+            (self.extraction_errors, "Extraction worker"),
+            (self.maintenance_errors, "Memory maintenance worker"),
+        ):
+            try:
+                self._raise_errors(error_list, worker_name)
+            except RuntimeError as error:
+                logger.warning(
+                    "[MEMORY] %s reported errors during shutdown: %s",
+                    worker_name,
+                    error,
+                )

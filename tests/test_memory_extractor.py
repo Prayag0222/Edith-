@@ -158,17 +158,76 @@ class MemoryExtractorTests(unittest.TestCase):
         self.assertEqual(memory["importance"], 0.88)
         self.assertEqual(memory["valid_from"], "2026-01-01")
 
-        invalid = _StubLLM([json.dumps({
+    def test_invalid_candidate_is_rejected_without_discarding_valid_ones(self):
+        """A single malformed candidate must not lose the rest of the batch."""
+        llm = _StubLLM([json.dumps({
+            "memories": [
+                {
+                    "type": "fact",
+                    "key": "x",
+                    "value": "y",
+                    "confidence": 1.4,
+                    "importance": 0.5,
+                },
+                {
+                    "type": "preference",
+                    "key": "response_style",
+                    "value": "Prefers concise technical explanations.",
+                    "confidence": 0.9,
+                    "importance": 0.8,
+                },
+                {
+                    "type": "unsupported_type",
+                    "key": "nope",
+                    "value": "nope",
+                },
+            ]
+        })])
+
+        with self.assertLogs("app.memory.extractor", level="WARNING"):
+            result = MemoryExtractor(llm).extract("A durable fact")
+
+        self.assertEqual(
+            [(item["type"], item["key"]) for item in result["memories"]],
+            [("preference", "response_style")],
+        )
+
+    def test_markdown_fenced_json_is_recovered(self):
+        """LLM code fences must not turn a usable response into a failure."""
+        llm = _StubLLM([
+            "```json\n"
+            + json.dumps({"memories": [{
+                "type": "preference",
+                "key": "software_preference",
+                "value": "Prefers offline and open-source software.",
+            }]})
+            + "\n```"
+        ])
+
+        memories = MemoryExtractor(llm).extract(
+            "I prefer offline and open-source software."
+        )["memories"]
+        self.assertEqual(memories[0]["key"], "software_preference")
+
+    def test_reversed_validity_interval_is_rejected(self):
+        llm = _StubLLM([json.dumps({
             "memories": [{
                 "type": "fact",
-                "key": "x",
-                "value": "y",
-                "confidence": 1.4,
-                "importance": 0.5,
+                "key": "gym_schedule",
+                "value": "Gym at 9 AM.",
+                "valid_from": "2026-06-01",
+                "valid_to": "2026-01-01",
             }]
         })])
-        with self.assertRaisesRegex(ValueError, "scores"):
-            MemoryExtractor(invalid).extract("A durable fact")
+
+        with self.assertLogs("app.memory.extractor", level="WARNING"):
+            result = MemoryExtractor(llm).extract("I moved my gym slot.")
+        self.assertEqual(result["memories"], [])
+
+    def test_malformed_json_still_fails_fast(self):
+        llm = _StubLLM(["not json at all"])
+        with self.assertRaisesRegex(ValueError, "not valid JSON"):
+            MemoryExtractor(llm).extract("I prefer tea.")
 
 
 if __name__ == "__main__":

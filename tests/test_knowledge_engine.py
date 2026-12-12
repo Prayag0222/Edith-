@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from app.experience.store import ExperienceStore
 from app.knowledge.service import KnowledgeService
-from app.memory.database import get_connection, initialize_database
+from app.memory.database import SCHEMA_VERSION, get_connection, initialize_database
 from app.memory.structured_service import StructuredMemoryService
 
 
@@ -279,7 +279,7 @@ class KnowledgeEngineTests(unittest.TestCase):
 
         initialize_database()
         with get_connection() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             tables = {
                 row["name"] for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"

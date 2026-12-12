@@ -7,7 +7,7 @@ from app.adaptation.service import (
     DEFAULT_RETRIEVAL_CONFIG,
     StrategyExperimentService,
 )
-from app.memory.database import get_connection, initialize_database
+from app.memory.database import SCHEMA_VERSION, get_connection, initialize_database
 
 
 class StrategyExperimentTests(unittest.TestCase):
@@ -97,7 +97,7 @@ class StrategyExperimentTests(unittest.TestCase):
 
         initialize_database()
         with get_connection() as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 12)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             tables = {
                 row["name"] for row in connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"

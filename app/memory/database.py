@@ -6,7 +6,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -16,6 +16,7 @@ _REQUIRED_TABLES = {
     "structured_memory_relations",
     "experience_traces",
     "structured_memory_evidence",
+    "structured_memory_vectors",
     "user_model_inferences",
     "user_model_inference_evidence",
     "learning_candidates",
@@ -216,6 +217,22 @@ def _initialize_schema(connection):
             connection.execute("""
                 CREATE INDEX IF NOT EXISTS idx_structured_evidence_memory
                 ON structured_memory_evidence(memory_id, observed_at, id)
+            """)
+
+            # Semantic index for structured memories, mirroring memory_vectors.
+            # Additive only: a database that never writes a row here keeps
+            # working, and retrieval falls back to lexical matching.
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS structured_memory_vectors (
+                    memory_id INTEGER PRIMARY KEY
+                        REFERENCES structured_memories(id) ON DELETE CASCADE,
+                    embedding TEXT NOT NULL,
+                    content_hash TEXT NOT NULL
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_structured_memory_vectors_hash
+                ON structured_memory_vectors(content_hash)
             """)
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS user_model_inferences (
