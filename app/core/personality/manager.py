@@ -12,8 +12,10 @@ Purpose:
 import random
 from datetime import datetime
 
-from app.core.identity import VESPER_IDENTITY
-from app.core.behavior import VESPER_BEHAVIOR
+from app.core.personality.identity import VESPER_IDENTITY
+from app.core.personality.behavior import VESPER_BEHAVIOR
+from app.personality.adaptive_humour.humour_preferences import HumourPreferenceManager
+from app.personality.adaptive_humour.humour_engine import HumourEngine
 
 
 COMMUNICATION_RULES = """
@@ -33,15 +35,19 @@ COMMUNICATION RULES
 class PersonalityManager:
     """Builds the model-independent system prompt for VESPER."""
 
-    def __init__(self):
+    def __init__(self, structured_memory_service=None):
         self.identity = VESPER_IDENTITY
         self.behavior = VESPER_BEHAVIOR
+        self.structured_memory_service = structured_memory_service
+        self.humour_prefs = HumourPreferenceManager(structured_memory_service)
+        self.humour_engine = HumourEngine(self.humour_prefs)
 
     def build_system_prompt(
         self,
         identity_block: str,
         memory_section: str,
         runtime_context: str,
+        user_context: str = "",
     ) -> str:
         """Assemble the final system message.
 
@@ -50,6 +56,7 @@ class PersonalityManager:
         for this turn), communication rules fourth (style), behavior last
         (durable character guidance).
         """
+        humour_context = self.humour_engine.generate_humour(user_context)
 
         return f"""
 {VESPER_IDENTITY}
@@ -59,6 +66,9 @@ CURRENT IDENTITY
 
 RUNTIME CAPABILITY AWARENESS
 {runtime_context}
+
+ADAPTIVE HUMOUR CONTEXT
+{humour_context}
 
 {memory_section}
 

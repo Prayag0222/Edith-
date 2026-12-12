@@ -14,7 +14,7 @@ from app.core.commands import (
 )
 from app.core.config import Settings
 from app.core.lifecycle import ApplicationLifecycle, SingleInstanceGuard
-from app.core.personality import PersonalityManager
+from app.core.personality.manager import PersonalityManager
 from app.llm.model_manager import get_manager
 from app.ui.system_tray import EdithSystemTray
 from app.llm.client import OllamaClient
@@ -500,15 +500,8 @@ def main():
         edith = EdithAssistant()
         model_manager = get_manager()
         llm = OllamaClient(edith)
-        personality = PersonalityManager()
-
-        voice = VoiceEngine()
-        cleanup.callback(voice.close)
-
-        tts = TextToSpeech()
-        cleanup.callback(tts.close)
-
         memory = MemoryService()
+        personality = PersonalityManager(structured_memory_service=memory.structured_memory)
 
         memory_manager = MemoryManager(
             llm,

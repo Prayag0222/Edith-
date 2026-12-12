@@ -8,7 +8,7 @@ import urllib.request
 from contextlib import contextmanager
 
 from app.core.config import settings
-from app.core.personality import PersonalityManager
+from app.core.personality.manager import PersonalityManager
 from app.llm.model_manager import ModelManager, get_manager
 from llm.online_client import OnlineLLMClient
 from app.tools.registry import get_tool_schemas, execute_tool

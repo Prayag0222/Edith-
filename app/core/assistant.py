@@ -1,4 +1,4 @@
-from app.core.identity import VESPER_IDENTITY
+from app.core.personality.identity import VESPER_IDENTITY
 from datetime import datetime, timezone
 import time
 
