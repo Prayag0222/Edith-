@@ -138,14 +138,18 @@ class _NoOpMemoryManager:
         return []
 
 
-def _actual_evidence(service, query):
+def _actual_evidence(service, query, retrieval_config):
     episodic = [
         {
             "source": "episodic",
             "id": item["message_id"],
             "content": item["content"],
         }
-        for item in service.get_relevant_memories(query, top_k=10)
+        for item in service.get_relevant_memories(
+            query,
+            top_k=retrieval_config["top_k"],
+            min_score=retrieval_config["min_score"],
+        )
         if item.get("is_match")
     ]
     structured = [
@@ -174,7 +178,7 @@ def _matches_evidence(actual, expected):
     )
 
 
-def _run_memory_case(case):
+def _run_memory_case(case, retrieval_config):
     with tempfile.TemporaryDirectory(prefix="vesper-memory-eval-") as directory:
         database_path = Path(directory) / "evaluation.db"
         with patch("app.memory.database.DATABASE_PATH", database_path):
@@ -205,8 +209,14 @@ def _run_memory_case(case):
                 )
                 seeded_messages.append(message_id)
 
-            context = service.get_context(case["question"], top_k=10)
-            actual = _actual_evidence(service, case["question"])
+            context = service.get_context(
+                case["question"],
+                top_k=retrieval_config["top_k"],
+                min_score=retrieval_config["min_score"],
+            )
+            actual = _actual_evidence(
+                service, case["question"], retrieval_config
+            )
             expected = case.get("expected_evidence", [])
             matched_expected = [
                 item for item in expected
@@ -306,14 +316,32 @@ def _run_memory_case(case):
             }
 
 
-def evaluate(dataset_path=DEFAULT_DATASET):
+def evaluate(dataset_path=DEFAULT_DATASET, retrieval_config=None):
+    retrieval_config = retrieval_config or {"top_k": 10, "min_score": 0.30}
+    if (
+        not isinstance(retrieval_config, dict)
+        or isinstance(retrieval_config.get("top_k"), bool)
+        or not isinstance(retrieval_config.get("top_k"), int)
+        or not 1 <= retrieval_config["top_k"] <= 100
+        or isinstance(retrieval_config.get("min_score"), bool)
+        or not isinstance(retrieval_config.get("min_score"), (int, float))
+        or not 0.0 <= retrieval_config["min_score"] <= 1.0
+    ):
+        raise ValueError("Invalid memory retrieval strategy configuration")
+    retrieval_config = {
+        "top_k": retrieval_config["top_k"],
+        "min_score": float(retrieval_config["min_score"]),
+    }
     dataset = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
     extraction_client = _FixtureExtractionClient(dataset["extraction_cases"])
     extraction_results = _extraction_scores(
         MemoryExtractor(extraction_client),
         dataset["extraction_cases"],
     )
-    cases = [_run_memory_case(case) for case in dataset["memory_cases"]]
+    cases = [
+        _run_memory_case(case, retrieval_config)
+        for case in dataset["memory_cases"]
+    ]
 
     true_positive = sum(item["true_positive"] for item in cases)
     false_positive = sum(item["false_positive"] for item in cases)
@@ -330,6 +358,7 @@ def evaluate(dataset_path=DEFAULT_DATASET):
 
     return {
         "dataset_version": dataset["version"],
+        "retrieval_strategy": retrieval_config,
         "case_count": len(cases),
         "extraction": extraction_results,
         "retrieval": {

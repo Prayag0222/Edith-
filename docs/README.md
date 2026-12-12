@@ -18,6 +18,15 @@ a document and the checked-out code differ.
   Conversation and structured memory, semantic/lexical/recent retrieval,
   SQLite persistence and scaling safeguards, memory-grounded responses,
   persona and language behavior, and a practical debugging guide.
+- [Knowledge Engine](./KNOWLEDGE_ENGINE.md)
+  External document ingestion, source-backed claims, provenance-aware
+  retrieval, and explicit connections to personal memories and experiences.
+- [Adaptive Reasoning](./ADAPTIVE_REASONING.md)
+  Versioned and offline-evaluated retrieval experiments with explicit review
+  and no production activation.
+- [Planning and Decision Engine](./PLANNING_AND_DECISION_ENGINE.md)
+  Explicit goal plans, task dependencies, blockers, evidence links, and
+  transparent option comparisons.
 - [Native OpenWakeWord System Guide](./WAKE_WORD_SYSTEM.md)
   Offline wake-word architecture, audio framing, model configuration, tuning,
   standalone testing, and troubleshooting.

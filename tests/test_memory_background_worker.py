@@ -1,10 +1,14 @@
 import threading
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from app.conversation.service import ConversationService
 from app.core.assistant import EdithAssistant
 from app.llm.client import OllamaClient
+from app.memory.database import get_connection, initialize_database
 from app.memory.workers.worker_manager import BackgroundMemoryWorker
 
 
@@ -25,7 +29,12 @@ class _MemoryService:
 
     def store_message(self, session_id, role, content):
         self.sync_writes.append((session_id, role, content))
-        return len(self.sync_writes)
+        with get_connection() as connection:
+            cursor = connection.execute(
+                "INSERT INTO messages(session_id, role, content) VALUES (?, ?, ?)",
+                (session_id, role, content),
+            )
+            return cursor.lastrowid
 
     def get_context(self, text):
         return "memory context"
@@ -48,6 +57,19 @@ class _LLM:
 
 
 class BackgroundMemoryWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.path_patch = patch(
+            "app.memory.database.DATABASE_PATH",
+            Path(self.temp_dir.name) / "worker.db",
+        )
+        self.path_patch.start()
+        initialize_database()
+
+    def tearDown(self):
+        self.path_patch.stop()
+        self.temp_dir.cleanup()
+
     def test_synchronous_fallback_and_conversation_trimming_remain(self):
         memory = _MemoryService()
         manager = _MemoryManager()

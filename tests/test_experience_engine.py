@@ -9,7 +9,8 @@ from app.conversation.service import ConversationService
 from app.core.assistant import VesperAssistant
 from app.experience.store import ExperienceStore
 from app.experience.worker import ExperienceWorker
-from app.memory.database import get_connection, initialize_database
+from app.experience.learning import LearningEngine
+from app.memory.database import SCHEMA_VERSION, get_connection, initialize_database
 from app.memory.workers.worker_manager import BackgroundMemoryWorker
 
 
@@ -215,6 +216,24 @@ class ExperienceEngineTests(unittest.TestCase):
             self.assertEqual(trace["response_status"], "generated")
             self.assertEqual(trace["task_outcome"], "unknown")
             self.assertIsNone(trace["outcome_evidence"])
+            with get_connection() as connection:
+                self.assertEqual(
+                    connection.execute("PRAGMA user_version").fetchone()[0],
+                    SCHEMA_VERSION,
+                )
+                tables = {
+                    row["name"] for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                self.assertIn("learning_candidates", tables)
+                self.assertIn("learning_candidate_evidence", tables)
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM experience_traces WHERE id = 7"
+                    ).fetchone()[0],
+                    1,
+                )
         finally:
             legacy_patch.stop()
             legacy_dir.cleanup()
@@ -233,6 +252,104 @@ class ExperienceEngineTests(unittest.TestCase):
         worker.wait_until_idle()
         worker.close()
         self.assertEqual(store.items, [{"status": "success"}])
+
+    def test_learning_candidates_require_repeated_verified_success(self):
+        store = ExperienceStore()
+        learning = LearningEngine()
+        common = {
+            "user_message_id": None,
+            "assistant_message_id": None,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "ended_at": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": 1,
+            "response_status": "generated",
+            "tool_names": ["search", "open"],
+        }
+        unknown_id = store.record(
+            **common, session_id="unknown", task_outcome="unknown"
+        )
+        failed_unknown_id = store.record(
+            **{**common, "response_status": "failed"},
+            session_id="failed-unknown",
+            task_outcome="unknown",
+        )
+        store.record(
+            **common, session_id="one", task_outcome="succeeded",
+            outcome_evidence={"source": "test_signal", "verified": True},
+        )
+        self.assertEqual(learning.analyze(), [])
+
+        success_ids = []
+        for session in ("two", "three"):
+            success_ids.append(store.record(
+                **common, session_id=session, task_outcome="succeeded",
+                outcome_evidence={"source": "test_signal", "verified": True},
+            ))
+        candidate, = learning.analyze()
+        self.assertEqual(candidate["confidence"], 1.0)
+        self.assertEqual(len(candidate["supporting_trace_ids"]), 3)
+        self.assertTrue(set(success_ids).issubset(candidate["supporting_trace_ids"]))
+        self.assertNotIn(unknown_id, candidate["supporting_trace_ids"])
+        self.assertNotIn(failed_unknown_id, candidate["supporting_trace_ids"])
+        self.assertTrue(candidate["created_at"])
+        self.assertTrue(candidate["updated_at"])
+
+        # Re-analysis is idempotent and cannot inflate confidence or evidence.
+        replay, = learning.analyze()
+        self.assertEqual(replay["confidence"], candidate["confidence"])
+        self.assertEqual(replay["supporting_trace_ids"], candidate["supporting_trace_ids"])
+
+    def test_learning_links_failures_as_contradictions_and_review_is_explicit(self):
+        store = ExperienceStore()
+        learning = LearningEngine()
+        common = {
+            "user_message_id": None,
+            "assistant_message_id": None,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "ended_at": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": 1,
+            "response_status": "generated",
+            "tool_names": ["search"],
+        }
+        success_ids = [store.record(
+            **common, session_id=f"ok-{index}", task_outcome="succeeded",
+            outcome_evidence={"source": "explicit_check", "verified": True},
+        ) for index in range(3)]
+        failure_id = store.record(
+            **common, session_id="failed", task_outcome="failed",
+            outcome_evidence={"source": "explicit_check", "verified": True},
+        )
+        candidate, = learning.analyze()
+        self.assertEqual(candidate["confidence"], 0.75)
+        self.assertEqual(candidate["supporting_trace_ids"], success_ids)
+        self.assertEqual(candidate["contradictory_trace_ids"], [failure_id])
+        rejected = learning.review(candidate["id"], "rejected")
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(learning.list_candidates("candidate"), [])
+        with self.assertRaisesRegex(ValueError, "already reviewed"):
+            learning.review(candidate["id"], "accepted")
+
+    def test_reanalysis_preserves_reviewed_candidate_status(self):
+        store = ExperienceStore()
+        learning = LearningEngine()
+        common = {
+            "user_message_id": None,
+            "assistant_message_id": None,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "ended_at": datetime.now(timezone.utc).isoformat(),
+            "duration_ms": 1,
+            "response_status": "failed",
+            "task_outcome": "succeeded",
+            "tool_names": ["inspect"],
+            "outcome_evidence": {"source": "verified_postcondition", "verified": True},
+        }
+        store.record(**common, session_id="one")
+        store.record(**common, session_id="two")
+        candidate, = learning.analyze()
+        accepted = learning.review(candidate["id"], "accepted")
+        again, = learning.analyze()
+        self.assertEqual(again["status"], "accepted")
+        self.assertEqual(again["confidence"], accepted["confidence"])
 
 
 if __name__ == "__main__":

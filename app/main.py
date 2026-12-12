@@ -507,7 +507,10 @@ def main():
 
         memory = MemoryService()
 
-        memory_manager = MemoryManager(llm)
+        memory_manager = MemoryManager(
+            llm,
+            embedding_service=memory.embedding_service,
+        )
 
         memory_worker = BackgroundMemoryWorker(
             memory,

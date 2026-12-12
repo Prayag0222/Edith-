@@ -63,6 +63,10 @@ EDITH answers from the evidence, or says no matching note was found
 | Re-decoding stored vectors on every nearby query wasted time. | Recent indexed vectors use a lock-protected, five-second in-process cache, updated after local vector writes. | Repeated queries can reuse the loaded candidate set; expiry limits stale data. |
 | SQLite readers and writers could contend, and structured lookups lacked a matching normalized index. | Connections use WAL, busy timeout, normal synchronous mode, and indexes aligned with query shapes. | This improves local concurrency and reduces avoidable scans without changing the storage architecture. |
 | EDITH could sound generic, mix languages, or respond to absent memories with a canned disclaimer. | Identity and behavior guidance now emphasize natural tone, explicit language preference, evidence-based memory answers, and honest no-match wording. | The assistant is guided to answer naturally without inventing recalled details. |
+| Persistence retry signaled receipt on first transient failure. | Receipt event is set only on final success; terminal failures signal exactly once after retry exhaustion. | Extraction no longer reads a transient error before a retry recovers. |
+| Newly extracted memories had no semantic vector. | `MemoryManager(ollama_client, embedding_service=...)`; `app/main.py` now passes `memory.embedding_service`, reusing the already-loaded model. | Background extraction now indexes semantic vectors. |
+| Pre-existing structured memories never got vectors. | `MemoryService.__init__()` calls a best-effort, idempotent `backfill_embeddings()`; failures log a warning and never block startup. | Existing memories become semantically searchable after upgrade. |
+| Oversized context lines stopped selection and dropped later records. | Oversized lines are skipped instead of ending selection; shorter later records can fit. | The short decisive match is retained within the same budget. |
 
 ## 2. Important terms
 
@@ -119,6 +123,9 @@ uses the maximum:
 | Total memory context | At most 6,000 characters and a 1,800-token provider-neutral estimate |
 | Background indexing batch | At most 1,000 messages per batch |
 | Indexed-vector in-memory cache | 5 seconds, maximum 50,000 rows |
+| Structured semantic vectors | At most 50,000 rows |
+| Persistence retries | 3 attempts with exponential backoff (0.5s, 1s, 2s) |
+| Extraction retries | 2 attempts with linear backoff (1s, 2s) |
 
 These bounds make work more predictable as the history grows. They also mean
 that a record older than a relevant search window can be missed; details are
@@ -134,8 +141,9 @@ in the limitations section.
   - Opens short-lived connections with a 5-second SQLite timeout, foreign
     keys enabled, a 5-second busy timeout, and `synchronous=NORMAL`.
   - Enables WAL (write-ahead logging) for connections and initializes the
-    version 4 schema, required indexes, an optional FTS5 index, and structured
-    memory relationship records
+    version 13 schema, required indexes, optional FTS5 indexes, experience,
+    knowledge, strategy evaluation, and planning tables, plus structured
+    memory relationships and structured semantic vectors
     transactionally. Existing messages are backfilled into FTS5 on creation.
   - `initialize_database()` creates tables and indexes if they do not exist.
     Application startup must call it before memory operations. A store method
@@ -166,7 +174,9 @@ in the limitations section.
 - `app/memory/time_parser.py`: supports the current words `today` and
   `yesterday`, interpreted in `Asia/Kolkata`, and returns UTC range boundaries.
 - `app/memory/structured_service.py`: validates and exposes structured-memory
-  operations.
+  operations. Optionally indexes embeddings for semantic retrieval; embedding
+  failures never block structured writes. Includes `backfill_embeddings()` for
+  idempotent indexing of pre-existing rows.
 - `app/memory/extractor.py`: asks the extraction LLM for strict JSON containing
   durable memory candidates, then validates the returned fields.
 - `app/memory/manager.py`: sends extracted candidates to the structured
@@ -267,6 +277,27 @@ This table stores evidence-backed links between structured-memory rows:
 rows and is not a general entity graph. Related-memory suggestions are
 calculated at read time and do not create persisted facts.
 
+### `structured_memory_vectors`
+
+| Column | Purpose |
+| --- | --- |
+| `memory_id` | Primary key; foreign key to `structured_memories.id`, with cascade delete. |
+| `embedding` | JSON-encoded vector for semantic structured-memory retrieval. |
+| `content_hash` | SHA-256 of the embedded text; used for idempotent backfill. |
+
+This table stores semantic vectors for structured memories. It is optional:
+structured memories without a vector are still found by lexical retrieval.
+Embedding failures never block structured writes. The `content_hash` column
+lets backfill skip rows whose text has not changed. An index on `content_hash`
+supports that check.
+
+On startup, `MemoryService` performs a best-effort idempotent backfill of
+embeddings for existing structured memories that lack vectors. This runs
+synchronously during initialization; failures are logged as warnings and do
+not block the application from starting. Subsequent startups skip rows whose
+content hash already matches, making backfill effectively a one-time cost
+per upgrade.
+
 ### Indexes created at initialization
 
 - Unique `memory_vectors(message_id)` for one vector per message.
@@ -275,6 +306,7 @@ calculated at read time and do not create persisted facts.
 - `messages(created_at)` for date-range reads.
 - `structured_memories(type, key)` and a normalized expression index on
   `LOWER(TRIM(type))`, `LOWER(TRIM(key))`.
+- `structured_memory_vectors(content_hash)` for idempotent embedding backfill.
 
 SQLite's foreign-key enforcement is enabled on each connection. WAL helps
 readers and writers coexist more smoothly, but it does not make writes
@@ -314,6 +346,17 @@ This is intentional error isolation: losing semantic indexing should not
 silently erase a message that was already committed. It also means message
 count and embedding count may temporarily differ.
 
+### Persistence receipt and retry semantics
+
+The persistence worker retries up to 3 times with exponential backoff
+(0.5 s, 1 s, 2 s). A completion receipt is returned to the caller and is
+**signaled only on final success** (`receipt["error"] = None`, `event.set()`).
+Transient failures during retry do not signal the receipt, so the extraction
+worker never observes an intermediate error. On terminal failure (all retries
+exhausted or unrecoverable error), the receipt is signaled once with the final
+error and the error callback runs exactly once. This guarantees that
+extraction proceeds only after the source message is durably persisted.
+
 ### Structured facts and preferences
 
 The extraction path is separate from conversation-message persistence:
@@ -334,9 +377,18 @@ MemoryManager.process_message()
    |
    +--> StructuredMemoryService.remember(type, key, value, confidence,
    |    importance, validity dates, source message ID)
+   |    (embedding_service is optionally provided; failures never block write)
    |
    +--> structured_store upsert commits the record
+   |
+   +--> optional embedding indexed with content_hash for idempotent backfill
 ```
+
+The `MemoryManager` constructor accepts an optional `embedding_service`. When
+provided (as in `app/main.py`, which passes `memory.embedding_service`), the
+background extraction path indexes semantic vectors for newly remembered
+structured facts. If the embedding service is unavailable or embedding fails,
+the structured write still succeeds—embedding failures never block persistence.
 
 The extractor is deliberately conservative. Its prompt asks for explicit,
 durable facts, preferences, projects, people, goals, and habits, with
@@ -422,6 +474,24 @@ retained as a repair fallback, and results are deduplicated by message ID.
 
 Keyword retrieval cannot reliably match synonyms or different phrasing; the
 semantic channel addresses paraphrases independently.
+
+### Structured semantic retrieval (new in schema v13)
+
+Structured memories can now be retrieved by semantic similarity using
+the `structured_memory_vectors` table. The process mirrors episodic retrieval:
+
+1. Normalize the query embedding.
+2. Load up to 50,000 structured vectors joined to their records.
+3. Compute cosine similarity; keep candidates above `MIN_STRUCTURED_SEMANTIC_SCORE` (0.30).
+4. Lexical structured results are ranked first; semantic-only results are
+   appended using RRF with the same rank constant (60).
+5. Lexical ranking still wins: a direct key/value word match ranks above
+   a pure semantic match.
+
+This enables paraphrase recall for structured facts without lexical overlap
+(e.g., query “When do I usually go to the gym?” recalls stored
+“Prefers working out in the morning.”). Lexical fallback remains fully
+functional when vectors are unavailable.
 
 ### Broad recent-history queries
 
@@ -596,8 +666,12 @@ public `get_context()` method delegates to it.
      could not be checked.
 6. Adds structured facts first, then dated or semantic conversation lines.
 7. Truncates overly long message content, then selects complete lines under a
-   6,000-character ceiling and a 1,800-token estimate. Structured entries
-   appear before episodic records, so they receive priority within the bound.
+   6,000-character ceiling and a 1,800-token estimate. **Structured entries,
+   direct matches, conflict markers, and historical records now share the
+   highest priority (4); conversation context lines have priority 2.** An
+   oversized line is skipped rather than terminating selection, allowing
+   shorter later records to fit within the budget. This preserves the short
+   decisive match that the older code would drop after an oversized line.
 8. Logs retrieved and injected counts, sources, query-token count, and time.
 
 If one source fails but the other has results, the context includes the
@@ -713,7 +787,7 @@ builder includes them. If EDITH does not follow a language or memory rule,
 inspect the final prompt/messages and verify that the context and behavior
 instructions actually reached the model.
 
-## 12. Caching, scaling, and operational safety
+## 13. Caching, scaling, and operational safety
 
 ### Short-lived vector cache
 
@@ -759,7 +833,64 @@ in a `-wal` sidecar until checkpointed. Do not copy only the main database
 file while a writer is active and assume the backup is complete. Never delete
 memory rows to “fix” retrieval without checking IDs and foreign-key effects.
 
-## 13. Logs: what to expect
+## 14. Verified evaluation metrics (deterministic fixtures)
+
+The `scripts/evaluate_memory.py` script runs a fixed evaluation dataset
+(`tests/fixtures/memory_evaluation.json`) and produces deterministic metrics.
+These are **fixture scores**, not production quality measurements—they verify
+the implementation against a controlled dataset.
+
+| Metric | Value | Note |
+| --- | ---: | --- |
+| Extraction precision | 0.50 | Fixture outcome; TP=2, FP=2, FN=1 |
+| Extraction recall | 0.667 | Fixture outcome |
+| Retrieval precision | 0.875 | Fixture outcome; TP=7, FP=1, FN=0 |
+| Retrieval recall | 1.000 | Fixture outcome |
+| Context relevance | 1.000 | Fixture outcome |
+| Temporal correctness | 1.000 | Fixture outcome |
+| Persistence reliability | 1.000 | Fixture outcome |
+| Conflict handling | 1.000 | Fixture outcome |
+| End-to-end recall | 1.000 | Fixture outcome |
+| Unknown response safe | true | Fixture outcome |
+
+These scores are identical for pre-overhaul HEAD and the current code because
+the evaluation fixtures are deterministic and the implementation preserves
+the same behavior for the tested scenarios. They do not measure real-world
+extraction or retrieval quality.
+
+### Context token consumption (measured, not estimated)
+
+Benchmark: 10 long structured records plus two episodic matches (one oversized
+long line, one short decisive line), the same inputs run against the
+pre-overhaul HEAD (extracted to a temp dir via `git archive`) and the current
+code.
+
+| Build | Short decisive match kept | Context chars | Estimated tokens |
+| --- | --- | ---: | ---: |
+| Pre-overhaul (HEAD) | No — dropped after oversized line | 5,237 | 1,746 |
+| Current | Yes | 5,300 | 1,767 |
+
+The older selector stopped at the first line that did not fit and discarded
+the short match. The current selector skips oversized lines and admits
+shorter ones. Both stay inside the 6,000-character / 1,800-token budget;
+the current build uses ~21 more tokens (1.2%) to keep the decisive record.
+In the normal (non-oversized) scenario the token totals are unchanged
+(1,533 vs 1,531 in a matched fixture), so this is prioritization, not
+token inflation.
+
+### Real-model paraphrase recall (all-MiniLM-L6-v2, not a stub)
+
+Stored: "Prefers working out in the morning." Query: "When do I usually go
+to the gym?" (no lexical overlap)
+
+| Build | Result | Semantic score |
+| --- | --- | ---: |
+| Pre-overhaul (HEAD) | MISS (no result) | — |
+| Current | Recalled | 0.543 |
+
+---
+
+## 15. Logs: what to expect
 
 The intended memory logs are high-signal rather than per-message console
 prints:
@@ -781,7 +912,7 @@ Use the configured Python logging handlers/levels to view these records.
 Avoid adding `print()` statements or logging full conversation text, health
 details, or credentials.
 
-## 14. Limitations and careful interpretation
+## 16. Limitations and careful interpretation
 
 1. **Not perfect recall:** ranking, stop-word rules, limits, and model quality
    all affect what is found.
@@ -813,7 +944,7 @@ details, or credentials.
     loading. Install/provision model files separately through the project's
     approved setup process.
 
-## 15. Troubleshooting: trace one memory end to end
+## 17. Troubleshooting: trace one memory end to end
 
 ### “EDITH does not remember a conversation”
 
@@ -877,7 +1008,7 @@ the 50,000-row search window, and how many records are being expanded into
 context. Compare the retrieval log's elapsed milliseconds across repeated
 queries. Do not optimize from one cold model load alone.
 
-## 16. Safe developer verification
+## 18. Safe developer verification
 
 ### Inspect the existing database without writing test messages
 
@@ -928,7 +1059,7 @@ measure retrieval.
   and clips long message content.
 - A missing embedding can be backfilled by batched indexing.
 
-## 17. A reliable mental model
+## 19. A reliable mental model
 
 When diagnosing a bad answer, trace these stages in order:
 
@@ -957,7 +1088,7 @@ Fix the earliest failing stage. A prompt change cannot recover a message that
 was never stored; changing the database cannot make a model follow context it
 never received.
 
-## 18. Source files
+## 20. Source files
 
 Experience trace records distinguish response generation from task completion.
 `response_status=generated` only means VESPER emitted response text;
@@ -976,6 +1107,34 @@ supporting/contradictory evidence and review status, and never become
 structured facts automatically. Missing/low-confidence or unattributed
 records remain uncertain; historical/expired records remain outdated. See
 [`USER_MODEL.md`](USER_MODEL.md).
+
+The Learning Engine is documented in
+[`LEARNING_ENGINE.md`](LEARNING_ENGINE.md). Its first deterministic analysis
+rule uses only explicitly verified experience outcomes and recorded tool sets
+to create reviewable candidates. It does not change assistant behavior.
+
+The Knowledge Engine acquisition and retrieval API is documented in
+[`KNOWLEDGE_ENGINE.md`](KNOWLEDGE_ENGINE.md). It joins structured-memory
+evidence, existing memory relations, external document claims and sources,
+and experience traces. External knowledge remains separate from personal
+memories; only explicit, chunk-cited links connect them.
+
+Versioned retrieval experiments are documented in
+[`ADAPTIVE_REASONING.md`](ADAPTIVE_REASONING.md). Evaluated or approved
+profiles are not applied to production retrieval.
+
+Goal tracking and transparent decision comparisons are documented in
+[`PLANNING_AND_DECISION_ENGINE.md`](PLANNING_AND_DECISION_ENGINE.md). Planning
+records preserve goal proposals until explicit user approval, retain task
+status history and evidence references, and preserve previous plans during
+approved replanning. Completion requires task-linked evidence; evidence
+references are provenance pointers and are not automatically verified by the
+planning service. Planning does not execute tasks or alter assistant behavior.
+
+On-demand plan review and controlled tool permissions are documented in
+[`PROACTIVE_INTELLIGENCE.md`](PROACTIVE_INTELLIGENCE.md). Objective review
+returns evidence-linked suggestions; it does not schedule work or execute
+tools.
 
 Start with these files when changing memory behavior:
 
@@ -999,7 +1158,8 @@ Start with these files when changing memory behavior:
     language, memory-grounding rules, and handoff to the LLM.
 
 12. `scripts/evaluate_memory.py` and `tests/fixtures/memory_evaluation.json` —
-    deterministic quality metrics and the fixed evaluation dataset.
+    deterministic quality metrics and the fixed evaluation dataset (see
+    Section 14 for results).
 
 When a document and the current code disagree, follow the code and update this
 guide as part of the change.

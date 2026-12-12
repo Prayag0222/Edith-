@@ -6,15 +6,19 @@ import time
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+import numpy as np
+
 from app.memory.database import initialize_database
 from app.memory.backup import schedule_backup
 from app.memory.embeddings import EmbeddingService
 from app.memory.search import (
+    RRF_RANK_CONSTANT,
     index_messages as index_all_messages,
     search_memory,
     search_messages_in_range,
     expand_conversation_context,
 )
+from app.memory.structured_vectors import load_structured_embeddings
 from app.memory.time_parser import get_time_range
 from app.memory.message_store import save_message
 from app.memory.vector_store import save_embedding
@@ -27,6 +31,7 @@ MAX_MEMORY_CONTEXT_CHARS = 6000
 MAX_MEMORY_CONTEXT_TOKENS = 1800
 MAX_MEMORY_MESSAGE_CHARS = 800
 MAX_STRUCTURED_MEMORY_LINE_CHARS = 500
+MIN_STRUCTURED_SEMANTIC_SCORE = 0.30
 
 
 # --------------------------------------------------
@@ -87,6 +92,11 @@ def _temporal_local_date(value: str) -> date:
 
 
 def _fit_context_budget(context: str) -> str:
+    """Trim context to the memory budget, keeping the most relevant lines.
+
+    Direct matches outrank their surrounding conversation so a crowded history
+    cannot push the actual retrieval hits out of the prompt.
+    """
     if (
         len(context) <= MAX_MEMORY_CONTEXT_CHARS
         and _estimated_tokens(context) <= MAX_MEMORY_CONTEXT_TOKENS
@@ -94,35 +104,62 @@ def _fit_context_budget(context: str) -> str:
         return context
 
     suffix = "[Memory context shortened to fit the memory budget]"
-    prioritized = []
-    for index, line in enumerate(context.splitlines()):
+    lines = context.splitlines()
+
+    def _line_priority(line: str) -> int:
+        if line.startswith("[MATCH]"):
+            return 4
+        if line.startswith(("- ", "[CONFLICT] - ", "[HISTORICAL] - ")):
+            return 4
         if line.startswith("[CONTEXT]"):
-            priority = 3
-        elif line.startswith("[MATCH]"):
-            priority = 2
-        elif (
-            line.startswith("- ")
-            or line.startswith("[HISTORICAL] - ")
-            or line.startswith("[CONFLICT] - ")
-        ):
-            priority = 1
-        else:
-            priority = 0
-        prioritized.append((priority, index, line))
+            return 2
+        return 0
+
+    priorities = [_line_priority(line) for line in lines]
+
+    # Sections are separated by blank lines. Give each header/legend line the
+    # priority of the strongest record in its section, so a heading survives
+    # exactly as long as the records it introduces.
+    section_start = 0
+    for index in range(len(lines) + 1):
+        if index < len(lines) and lines[index].strip():
+            continue
+        section = priorities[section_start:index]
+        if section:
+            best = max(section)
+            for offset, priority in enumerate(section):
+                if not lines[section_start + offset].strip():
+                    continue
+                if priority == 0:
+                    priorities[section_start + offset] = best
+        section_start = index + 1
+
+    # Earlier lines win ties, so a section header precedes its records and the
+    # original retrieval ranking is preserved inside each priority class.
+    order = sorted(
+        range(len(lines)),
+        key=lambda index: (priorities[index], -index),
+        reverse=True,
+    )
 
     selected_indexes = set()
     used_chars = 0
     used_tokens = 0
-    for _, index, line in sorted(prioritized):
+    suffix_tokens = _estimated_tokens(suffix) + 1
+    for index in order:
+        if not lines[index].strip():
+            continue
+        line = lines[index]
         separator_chars = 1 if selected_indexes else 0
         candidate_chars = len(line) + separator_chars
         candidate_tokens = _estimated_tokens(line) + (1 if selected_indexes else 0)
         if (
             used_chars + candidate_chars + len(suffix) + 1 > MAX_MEMORY_CONTEXT_CHARS
-            or used_tokens + candidate_tokens + _estimated_tokens(suffix) + 1
-            > MAX_MEMORY_CONTEXT_TOKENS
+            or used_tokens + candidate_tokens + suffix_tokens > MAX_MEMORY_CONTEXT_TOKENS
         ):
-            break
+            # Skip an oversized line instead of stopping: a shorter line later
+            # in the ranking can still use the remaining budget.
+            continue
         selected_indexes.add(index)
         used_chars += candidate_chars
         used_tokens += candidate_tokens
@@ -130,7 +167,7 @@ def _fit_context_budget(context: str) -> str:
     if not selected_indexes:
         return suffix[:MAX_MEMORY_CONTEXT_CHARS]
     selected = [
-        line for index, line in enumerate(context.splitlines())
+        line for index, line in enumerate(lines)
         if index in selected_indexes
     ]
     return "\n".join([*selected, suffix])
@@ -146,7 +183,25 @@ class MemoryService:
         initialize_database()
         schedule_backup()
         self.embedding_service = EmbeddingService()
-        self.structured_memory = StructuredMemoryService()
+        self.structured_memory = StructuredMemoryService(
+            embedding_service=self.embedding_service,
+        )
+        self._backfill_structured_embeddings()
+
+    def _backfill_structured_embeddings(self):
+        """Index structured memories saved before vectors existed.
+
+        Idempotent: unchanged rows are skipped by content hash. Best-effort --
+        a failure here never prevents startup, and lexical retrieval still
+        works without vectors.
+        """
+        try:
+            self.structured_memory.backfill_embeddings()
+        except Exception:
+            logger.warning(
+                "[MEMORY] Structured embedding backfill skipped",
+                exc_info=True,
+            )
 
     # --------------------------------------------------
     # MESSAGE STORAGE
@@ -291,21 +346,20 @@ class MemoryService:
 
         query_words = _memory_terms(text)
 
-        if not query_words:
-            return []
-
         as_of_match = _AS_OF_DATE.search(text)
         historical_query = bool(
             _HISTORICAL_MEMORY_QUERY.search(text) or as_of_match
         )
+        if not query_words and not historical_query:
+            return []
+
         memories = self.structured_memory.get_all(
             include_history=historical_query,
         )
         as_of = date.fromisoformat(as_of_match.group(1)) if as_of_match else None
         effective_date = as_of or datetime.now(_LOCAL_TIMEZONE).date()
 
-        relevant = {}
-
+        candidates = []
         for memory in memories:
 
             valid_from = memory.get("valid_from")
@@ -333,7 +387,13 @@ class MemoryService:
                 )
             ):
                 continue
+            candidates.append(memory)
 
+        normalized_query = " ".join(text.casefold().split())
+        lexical_ranked = []
+        relevant = {}
+
+        for memory in candidates:
             memory_words = _memory_terms(
                 f"{memory['key']} {memory['value']}"
             )
@@ -342,44 +402,75 @@ class MemoryService:
             key_words = _memory_terms(memory["key"])
             key_matching_count = len(query_words & key_words)
 
-            if matching_count:
-                normalized_query = " ".join(text.casefold().split())
-                normalized_key = " ".join(
-                    memory["key"].replace("_", " ").casefold().split()
-                )
-                normalized_value = " ".join(memory["value"].casefold().split())
-                exact_key_match = int(
-                    len(normalized_key) > 2 and normalized_key in normalized_query
-                )
-                exact_value_match = int(
-                    len(normalized_value) > 2 and normalized_value in normalized_query
-                )
-                current_match = int(memory.get("status") == "current")
-                rank = (
-                    exact_key_match,
-                    exact_value_match,
-                    current_match if not historical_query else 1 - current_match,
-                    matching_count,
-                    key_matching_count,
-                    str(memory.get("updated_at") or ""),
-                    int(memory.get("id") or 0),
-                )
-                identity = (
-                    memory["type"].casefold(),
-                    memory["key"].casefold(),
-                )
-                if (
-                    not historical_query
-                    and memory.get("status") == "current"
-                ):
-                    identity = (*identity, _normalized_value(memory["value"]))
-                existing = relevant.get(identity)
+            if not matching_count:
+                continue
 
-                if existing is None or rank > existing[0]:
-                    candidate = dict(memory)
-                    if memory.get("status") == "historical":
-                        candidate["retrieval_temporal_status"] = "historical"
-                    relevant[identity] = (rank, candidate)
+            normalized_key = " ".join(
+                memory["key"].replace("_", " ").casefold().split()
+            )
+            normalized_value = " ".join(memory["value"].casefold().split())
+            exact_key_match = int(
+                len(normalized_key) > 2 and normalized_key in normalized_query
+            )
+            exact_value_match = int(
+                len(normalized_value) > 2 and normalized_value in normalized_query
+            )
+            current_match = int(memory.get("status") == "current")
+            rank = (
+                exact_key_match,
+                exact_value_match,
+                current_match if not historical_query else 1 - current_match,
+                matching_count,
+                key_matching_count,
+                str(memory.get("updated_at") or ""),
+                int(memory.get("id") or 0),
+            )
+            lexical_ranked.append((rank, memory))
+
+            identity = (
+                memory["type"].casefold(),
+                memory["key"].casefold(),
+            )
+            if (
+                not historical_query
+                and memory.get("status") == "current"
+            ):
+                identity = (*identity, _normalized_value(memory["value"]))
+            existing = relevant.get(identity)
+
+            if existing is None or rank > existing[0]:
+                candidate = dict(memory)
+                if memory.get("status") == "historical":
+                    candidate["retrieval_temporal_status"] = "historical"
+                relevant[identity] = (rank, candidate)
+
+        # Semantic channel: recovers records whose wording does not overlap the
+        # query at all, e.g. "gym" against "prefers working out in the morning".
+        semantic_scores = self._structured_semantic_scores(text, candidates)
+        semantic_ranked = sorted(
+            (
+                (score, memory_id)
+                for memory_id, score in semantic_scores.items()
+                if score >= MIN_STRUCTURED_SEMANTIC_SCORE
+            ),
+            key=lambda item: (item[0], item[1]),
+            reverse=True,
+        )
+
+        lexical_ranked.sort(key=lambda item: item[0], reverse=True)
+        candidates_by_id = {
+            memory["id"]: memory
+            for memory in candidates
+            if memory.get("id") is not None
+        }
+        semantic_only = self._semantic_only_memories(
+            lexical=[memory for _, memory in lexical_ranked],
+            semantic=[
+                candidates_by_id[memory_id]
+                for _, memory_id in semantic_ranked
+                if memory_id in candidates_by_id
+            ],
+        )
 
         identity_counts = {}
         for _, memory in relevant.values():
@@ -413,10 +504,117 @@ class MemoryService:
             reverse=True,
         )
 
-        return [
-            item[1]
-            for item in ordered[:8]
+        # Semantic-only hits never entered the lexical set; append them below
+        # the exact matches and mark any historical records for the formatter.
+        for memory in semantic_only:
+            memory["semantic_score"] = semantic_scores.get(memory["id"])
+            if memory.get("status") == "historical":
+                memory["retrieval_temporal_status"] = "historical"
+
+        lexical_output = [item[1] for item in ordered]
+        for memory in lexical_output:
+            memory["semantic_score"] = semantic_scores.get(memory.get("id"))
+
+        return (lexical_output + semantic_only)[:8]
+
+    # --------------------------------------------------
+    # STRUCTURED SEMANTIC CHANNEL
+    # --------------------------------------------------
+
+    def _structured_semantic_scores(self, text: str, candidates):
+        """Cosine similarity between the query and structured-memory vectors.
+
+        Returns an empty mapping when the model, the vectors, or the query
+        embedding is unavailable, which leaves lexical retrieval untouched.
+        """
+        if not candidates or not text or not text.strip():
+            return {}
+
+        embedding_service = getattr(self, "embedding_service", None)
+        if embedding_service is None:
+            return {}
+
+        try:
+            embeddings = load_structured_embeddings()
+        except Exception:
+            logger.warning(
+                "[MEMORY] Structured embeddings unavailable; lexical only",
+                exc_info=True,
+            )
+            return {}
+
+        usable = [
+            memory for memory in candidates
+            if embeddings.get(memory["id"]) is not None
         ]
+        if not usable:
+            return {}
+
+        try:
+            query_embedding = embedding_service.encode(text)
+            query_vector = np.asarray(
+                query_embedding, dtype=np.float32
+            ).reshape(-1)
+            norm = np.linalg.norm(query_vector)
+            if query_vector.size == 0 or not np.isfinite(query_vector).all():
+                return {}
+            if norm == 0:
+                return {}
+            query_vector = query_vector / norm
+        except Exception:
+            logger.warning(
+                "[MEMORY] Structured query embedding failed; lexical only",
+                exc_info=True,
+            )
+            return {}
+
+        scores = {}
+        for memory in usable:
+            try:
+                vector = np.asarray(
+                    embeddings[memory["id"]], dtype=np.float32
+                ).reshape(-1)
+                if (
+                    vector.shape != query_vector.shape
+                    or not np.isfinite(vector).all()
+                ):
+                    continue
+                vector_norm = np.linalg.norm(vector)
+                if vector_norm == 0:
+                    continue
+                scores[memory["id"]] = float(
+                    (vector / vector_norm) @ query_vector
+                )
+            except (TypeError, ValueError):
+                continue
+        return scores
+
+    @staticmethod
+    def _semantic_only_memories(lexical, semantic):
+        """Order semantic hits that lexical matching never surfaced.
+
+        Lexical results keep their own ranking. These extras are ranked by
+        reciprocal rank fusion contribution so that a record appearing in both
+        channels is never duplicated and the strongest semantic hits come first.
+        """
+        contributions = {}
+        for rank, memory in enumerate(semantic, start=1):
+            mem_id = memory.get("id")
+            if mem_id is not None:
+                contributions[mem_id] = contributions.get(
+                    mem_id, 0.0
+                ) + 1.0 / (RRF_RANK_CONSTANT + rank)
+
+        lexical_ids = {memory.get("id") for memory in lexical if memory.get("id") is not None}
+        semantic_only = [
+            dict(memory) for memory in semantic
+            if memory.get("id") not in lexical_ids
+        ]
+        semantic_only.sort(
+            key=lambda memory: (contributions.get(memory.get("id"), 0.0), memory.get("id") or 0),
+            reverse=True,
+        )
+        return semantic_only
 
     def get_structured_memories(self):
         return self.structured_memory.get_all()

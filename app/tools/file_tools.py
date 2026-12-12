@@ -275,23 +275,7 @@ def move_file(source: str = "", destination: str = "", confirmed: bool = False):
 
 
 def delete_file(path: str = "", confirmed: bool = False):
-    if not confirmed:
-        return {"ok": False, "blocked": True, "error": "File deletion is hard blocked"}
-    target = Path(path).expanduser().resolve()
-    if _is_blocked(target):
-        return {"ok": False, "error": "Blocked path"}
-    if not target.exists():
-        return {"ok": False, "error": "File not found"}
-    try:
-        if target.is_dir():
-            if target.name.lower() in {"", ".", ".."}:
-                return {"ok": False, "error": "Drive and root deletion is blocked"}
-            shutil.rmtree(str(target))
-        else:
-            target.unlink()
-        return {"ok": True, "deleted": str(target)}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+    return {"ok": False, "blocked": True, "error": "File deletion is hard blocked"}
 
 
 def extract_pdf_text(path: str = "", max_pages: int = 20, chunk_chars: int = 4000):

@@ -5,3 +5,4 @@ PARAMETER top_p 0.8
 PARAMETER top_k 20
 PARAMETER repeat_penalty 1.1
 PARAMETER num_ctx 4096
+PARAMETER num_gpu 999

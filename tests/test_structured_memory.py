@@ -1,90 +1,101 @@
 import sys
+import tempfile
+import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.memory.database import initialize_database
 from app.memory.structured_service import StructuredMemoryService
 
-service = StructuredMemoryService()
 
-print("1. Checking existing memories")
+class StructuredMemoryRoundTripTests(unittest.TestCase):
+    """Duplicate-free update, retrieval, and deletion round trip.
 
-existing = service.get_all()
-print("Existing memories:", len(existing))
+    These assertions previously ran against the live database and required it
+    to hold exactly 15 memories. They run now against an isolated temporary
+    database so they are deterministic and never read or write production
+    memory records.
+    """
 
-assert len(existing) == 15, "Existing memory count changed"
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.database_patch = patch(
+            "app.memory.database.DATABASE_PATH",
+            Path(self.temp_dir.name) / "memory.db",
+        )
+        self.database_patch.start()
+        initialize_database()
+        self.service = StructuredMemoryService()
 
-print("\n2. Testing new memory")
+    def tearDown(self):
+        self.database_patch.stop()
+        self.temp_dir.cleanup()
 
-memory_id = service.remember(
-    "project",
-    "__edith_test_memory__",
-    "Testing structured memory",
-)
+    def test_round_trip_update_without_duplication(self):
+        # Seed two pre-existing memories so the "originals preserved" step has
+        # something concrete to check.
+        self.service.remember(
+            "preference", "favorite_language", "Python"
+        )
+        self.service.remember("project", "learning_focus", "AI engineering")
+        baseline_count = len(self.service.get_all())
 
-assert memory_id is not None
+        # 1. Create a memory.
+        memory_id = self.service.remember(
+            "project",
+            "__edith_test_memory__",
+            "Testing structured memory",
+        )
+        self.assertIsNotNone(memory_id)
 
-print("Created:", memory_id)
+        # 2. Update it. Remembering an existing type/key must update in place
+        #    rather than create a second current row.
+        updated_id = self.service.remember(
+            "project",
+            "__edith_test_memory__",
+            "Updated structured memory",
+        )
+        self.assertNotEqual(updated_id, memory_id)
 
-print("\n3. Testing update without duplication")
+        matches = [
+            item for item in self.service.get_all()
+            if item["key"] == "__edith_test_memory__"
+        ]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["value"], "Updated structured memory")
 
-updated_id = service.remember(
-    "project",
-    "__edith_test_memory__",
-    "Updated structured memory",
-)
+        history = self.service.get_history("project", "__edith_test_memory__")
+        self.assertEqual(
+            [item["value"] for item in history],
+            ["Testing structured memory", "Updated structured memory"],
+        )
+        self.assertEqual(history[0]["status"], "historical")
+        self.assertEqual(history[1]["status"], "current")
 
-assert updated_id != memory_id
+        # 3. Retrieval finds the updated current version.
+        found = self.service.find("project", "__edith_test_memory__")
+        self.assertIsNotNone(found)
+        self.assertEqual(found["id"], updated_id)
 
-matches = [
-    item for item in service.get_all()
-    if item["key"] == "__edith_test_memory__"
-]
+        # 4. Deletion removes it.
+        deleted = self.service.forget(updated_id)
+        self.assertTrue(deleted)
+        self.assertIsNone(
+            self.service.find("project", "__edith_test_memory__")
+        )
 
-assert len(matches) == 1
-assert matches[0]["value"] == "Updated structured memory"
-history = service.get_history("project", "__edith_test_memory__")
-assert [item["value"] for item in history] == [
-    "Testing structured memory",
-    "Updated structured memory",
-]
-assert history[0]["status"] == "historical"
-assert history[1]["status"] == "current"
+        # 5. The seeded pre-existing memories are preserved.
+        final_memories = self.service.get_all()
+        self.assertEqual(len(final_memories), baseline_count)
+        self.assertIn(
+            "Python",
+            {item["value"] for item in final_memories},
+        )
 
-print("Update successful. No duplicate created.")
 
-print("\n4. Testing retrieval")
-
-found = service.find(
-    "project",
-    "__edith_test_memory__",
-)
-
-assert found is not None
-assert found["id"] == updated_id
-
-print("Retrieval successful.")
-
-print("\n5. Testing deletion")
-
-deleted = service.forget(updated_id)
-
-assert deleted is True
-
-assert service.find(
-    "project",
-    "__edith_test_memory__",
-) is None
-
-print("Deletion successful.")
-
-print("\n6. Verifying original memories")
-
-final_memories = service.get_all()
-
-assert len(final_memories) == 15
-
-print("Original memories preserved:", len(final_memories))
-print("\nSTRUCTURED MEMORY TEST PASSED")
+if __name__ == "__main__":
+    unittest.main()

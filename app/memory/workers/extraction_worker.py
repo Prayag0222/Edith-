@@ -5,6 +5,9 @@ import time
 
 logger = logging.getLogger(__name__)
 
+MAX_RETRIES = 2
+RETRY_DELAY = 1.0
+
 
 class ExtractionWorker:
 
@@ -54,6 +57,7 @@ class ExtractionWorker:
             )
 
         background_context = getattr(self.llm_lock, "background", None)
+
         try:
             if callable(background_context):
                 with background_context():
@@ -151,11 +155,32 @@ class ExtractionWorker:
                     queued_at = None
                     source_reference = None
 
-                self.process(
-                    user_message,
-                    queued_at=queued_at,
-                    source_reference=source_reference,
-                )
+                attempts = 0
+                while True:
+                    try:
+                        self.process(
+                            user_message,
+                            queued_at=queued_at,
+                            source_reference=source_reference,
+                        )
+                        break
+                    except Exception as error:
+                        attempts += 1
+                        if attempts > MAX_RETRIES:
+                            logger.error(
+                                "[MEMORY] Extraction failed after %d attempts",
+                                attempts,
+                            )
+                            error_callback(task, error)
+                            break
+
+                        logger.warning(
+                            "[MEMORY] Extraction retry %d/%d after error: %s",
+                            attempts,
+                            MAX_RETRIES,
+                            error,
+                        )
+                        time.sleep(RETRY_DELAY * attempts)
 
             except Exception as error:
                 error_callback(task, error)

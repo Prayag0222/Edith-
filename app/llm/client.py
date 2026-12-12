@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
@@ -311,6 +312,16 @@ COMMUNICATION RULES
             else get_tool_schemas(latest_user_query)
         )
         if fast_result is not None:
+            if fast_result.get("status") == "confirmation_required":
+                confirmation_id = fast_result.get("confirmation_id", "")
+                yield f"Approval required. Reply `confirm {confirmation_id}` to run it, or `reject {confirmation_id}`."
+                return
+            if re.fullmatch(r"(?:confirm|approve|reject|cancel)\s+[A-Za-z0-9_-]+", latest_user_query, re.I):
+                if fast_result.get("ok"):
+                    yield "The requested action was confirmed." if latest_user_query.lower().startswith(("confirm", "approve")) else "The action was rejected."
+                else:
+                    yield "That approval request is invalid or expired."
+                return
             if fast_result.get("ok"):
                 if request_state is not None:
                     request_state.update({
@@ -532,6 +543,7 @@ COMMUNICATION RULES
                     "content": (
                         "Summarize tool results in 1-2 short spoken sentences only. "
                         "Report real success or failure truthfully. "
+                    "If a tool result says confirmation_required, tell the user to reply with `confirm <confirmation_id>` or `reject <confirmation_id>`. Never call a confirmation tool yourself. "
                         "Do not read raw URLs or markdown, and do not claim an action happened unless the tool result says so."
                     ),
                 })

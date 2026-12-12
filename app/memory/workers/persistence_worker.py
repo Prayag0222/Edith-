@@ -1,7 +1,11 @@
 import logging
 import queue
+import time
 
 logger = logging.getLogger(__name__)
+
+MAX_RETRIES = 3
+RETRY_DELAY = 0.5
 
 
 class PersistenceWorker:
@@ -30,14 +34,21 @@ class PersistenceWorker:
             )
             if receipt is not None:
                 receipt["message_id"] = message_id
+                receipt["error"] = None
+                # Signal only on final success so an extraction worker waiting
+                # on this receipt never observes a transient first-attempt
+                # failure before a retry recovers.
+                receipt["event"].set()
             return message_id
         except Exception as error:
             if receipt is not None:
                 receipt["error"] = error
             raise
-        finally:
-            if receipt is not None:
-                receipt["event"].set()
+
+    def _signal_terminal_failure(self, task):
+        receipt = task.get("receipt")
+        if receipt is not None and not receipt["event"].is_set():
+            receipt["event"].set()
 
     def run(self, task_queue, error_callback):
 
@@ -48,9 +59,33 @@ class PersistenceWorker:
                 if task is None:
                     return
 
-                self.process(task)
+                attempts = 0
+                while True:
+                    try:
+                        self.process(task)
+                        break
+                    except Exception as error:
+                        attempts += 1
+                        if attempts > MAX_RETRIES:
+                            logger.error(
+                                "[MEMORY] Persistence failed after %d attempts",
+                                attempts,
+                            )
+                            self._signal_terminal_failure(task)
+                            error_callback(task, error)
+                            break
+
+                        logger.warning(
+                            "[MEMORY] Persistence retry %d/%d after error: %s",
+                            attempts,
+                            MAX_RETRIES,
+                            error,
+                        )
+                        # Exponential backoff for persistence might be better if it's a DB lock
+                        time.sleep(RETRY_DELAY * (2 ** (attempts - 1)))
 
             except Exception as error:
+                self._signal_terminal_failure(task)
                 error_callback(task, error)
 
             finally:

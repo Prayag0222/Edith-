@@ -6,7 +6,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 13
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -16,8 +16,33 @@ _REQUIRED_TABLES = {
     "structured_memory_relations",
     "experience_traces",
     "structured_memory_evidence",
+    "structured_memory_vectors",
     "user_model_inferences",
     "user_model_inference_evidence",
+    "learning_candidates",
+    "learning_candidate_evidence",
+    "knowledge_sources",
+    "knowledge_chunks",
+    "knowledge_entities",
+    "knowledge_entity_evidence",
+    "knowledge_claims",
+    "knowledge_claim_evidence",
+    "knowledge_memory_links",
+    "reasoning_strategy_versions",
+    "strategy_evaluations",
+    "plans",
+    "plan_tasks",
+    "plan_task_dependencies",
+    "plan_blockers",
+    "planning_decisions",
+    "planning_decision_options",
+    "planning_decision_choices",
+    "planning_evidence",
+    "plan_proposals",
+    "plan_proposal_tasks",
+    "plan_proposal_dependencies",
+    "planning_evidence_links",
+    "plan_task_events",
 }
 _REQUIRED_INDEXES = {
     "idx_memory_vectors_message_id",
@@ -30,6 +55,20 @@ _REQUIRED_INDEXES = {
     "idx_structured_evidence_memory",
     "idx_user_model_inferences_status",
     "idx_user_model_inference_evidence",
+    "idx_learning_candidate_evidence_trace",
+    "idx_knowledge_chunks_source",
+    "idx_knowledge_claims_subject_predicate",
+    "idx_knowledge_claim_evidence_claim",
+    "idx_knowledge_memory_links_memory",
+    "idx_strategy_evaluations_strategy",
+    "idx_plan_tasks_plan",
+    "idx_planning_decisions_plan",
+    "idx_planning_evidence_plan",
+    "idx_plan_proposals_status",
+    "idx_plan_proposal_tasks_proposal",
+    "idx_planning_evidence_links_targets",
+    "idx_plan_task_events_task",
+    "idx_plan_proposals_approval_message",
 }
 
 
@@ -179,6 +218,22 @@ def _initialize_schema(connection):
                 CREATE INDEX IF NOT EXISTS idx_structured_evidence_memory
                 ON structured_memory_evidence(memory_id, observed_at, id)
             """)
+
+            # Semantic index for structured memories, mirroring memory_vectors.
+            # Additive only: a database that never writes a row here keeps
+            # working, and retrieval falls back to lexical matching.
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS structured_memory_vectors (
+                    memory_id INTEGER PRIMARY KEY
+                        REFERENCES structured_memories(id) ON DELETE CASCADE,
+                    embedding TEXT NOT NULL,
+                    content_hash TEXT NOT NULL
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_structured_memory_vectors_hash
+                ON structured_memory_vectors(content_hash)
+            """)
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS user_model_inferences (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -306,6 +361,520 @@ def _initialize_schema(connection):
                 CREATE INDEX IF NOT EXISTS idx_experience_traces_started_at
                 ON experience_traces(started_at)
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS learning_candidates (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    strategy_key TEXT NOT NULL UNIQUE,
+                    tool_names TEXT NOT NULL,
+                    confidence REAL NOT NULL CHECK (
+                        confidence >= 0.0 AND confidence <= 1.0
+                    ),
+                    status TEXT NOT NULL DEFAULT 'candidate' CHECK (
+                        status IN ('candidate', 'accepted', 'rejected')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at TEXT
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS learning_candidate_evidence (
+                    candidate_id INTEGER NOT NULL REFERENCES learning_candidates(id)
+                        ON DELETE CASCADE,
+                    trace_id INTEGER NOT NULL REFERENCES experience_traces(id)
+                        ON DELETE CASCADE,
+                    evidence_role TEXT NOT NULL CHECK (
+                        evidence_role IN ('supporting', 'contradictory')
+                    ),
+                    PRIMARY KEY (candidate_id, trace_id)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_learning_candidate_evidence_trace
+                ON learning_candidate_evidence(trace_id)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_uri TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    source_type TEXT NOT NULL DEFAULT 'document',
+                    publisher TEXT,
+                    published_at TEXT,
+                    retrieved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    content_hash TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'current' CHECK (
+                        status IN ('current', 'superseded')
+                    ),
+                    supersedes_source_id INTEGER REFERENCES knowledge_sources(id)
+                        ON DELETE SET NULL,
+                    UNIQUE (source_uri, content_hash)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL REFERENCES knowledge_sources(id)
+                        ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL,
+                    locator TEXT,
+                    content TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    UNIQUE (source_id, ordinal)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_entities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    normalized_name TEXT NOT NULL UNIQUE,
+                    entity_type TEXT NOT NULL DEFAULT 'concept' CHECK (
+                        entity_type IN (
+                            'concept', 'person', 'organization', 'project',
+                            'product', 'topic', 'place', 'other'
+                        )
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_entity_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entity_id INTEGER NOT NULL REFERENCES knowledge_entities(id)
+                        ON DELETE CASCADE,
+                    source_id INTEGER NOT NULL REFERENCES knowledge_sources(id)
+                        ON DELETE CASCADE,
+                    chunk_id INTEGER REFERENCES knowledge_chunks(id)
+                        ON DELETE SET NULL,
+                    locator TEXT,
+                    UNIQUE (entity_id, source_id, locator)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_claims (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    subject_entity_id INTEGER NOT NULL REFERENCES knowledge_entities(id),
+                    predicate TEXT NOT NULL,
+                    normalized_predicate TEXT NOT NULL,
+                    object_value TEXT NOT NULL,
+                    normalized_object_value TEXT NOT NULL,
+                    object_entity_id INTEGER REFERENCES knowledge_entities(id),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (
+                        subject_entity_id, normalized_predicate,
+                        normalized_object_value
+                    )
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_claim_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    claim_id INTEGER NOT NULL REFERENCES knowledge_claims(id)
+                        ON DELETE CASCADE,
+                    source_id INTEGER NOT NULL REFERENCES knowledge_sources(id)
+                        ON DELETE CASCADE,
+                    chunk_id INTEGER REFERENCES knowledge_chunks(id)
+                        ON DELETE SET NULL,
+                    locator TEXT,
+                    UNIQUE (claim_id, source_id, locator)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS knowledge_memory_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id INTEGER NOT NULL REFERENCES knowledge_sources(id)
+                        ON DELETE CASCADE,
+                    memory_id INTEGER NOT NULL REFERENCES structured_memories(id)
+                        ON DELETE CASCADE,
+                    chunk_id INTEGER NOT NULL REFERENCES knowledge_chunks(id)
+                        ON DELETE CASCADE,
+                    relation_type TEXT NOT NULL CHECK (
+                        relation_type IN ('context', 'supports', 'contradicts')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (source_id, memory_id, chunk_id, relation_type)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_source
+                ON knowledge_chunks(source_id, ordinal)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_knowledge_claims_subject_predicate
+                ON knowledge_claims(subject_entity_id, normalized_predicate)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_knowledge_claim_evidence_claim
+                ON knowledge_claim_evidence(claim_id, source_id)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_knowledge_memory_links_memory
+                ON knowledge_memory_links(memory_id, source_id)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS reasoning_strategy_versions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    strategy_type TEXT NOT NULL CHECK (
+                        strategy_type IN ('memory_retrieval')
+                    ),
+                    version INTEGER NOT NULL CHECK (version > 0),
+                    config_json TEXT NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'draft' CHECK (
+                        status IN ('draft', 'evaluated', 'approved', 'rejected')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (name, version),
+                    UNIQUE (name, config_hash)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS strategy_evaluations (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    strategy_version_id INTEGER NOT NULL
+                        REFERENCES reasoning_strategy_versions(id)
+                        ON DELETE CASCADE,
+                    baseline_config_json TEXT NOT NULL,
+                    evaluator_version TEXT NOT NULL,
+                    dataset_name TEXT NOT NULL,
+                    dataset_version INTEGER NOT NULL,
+                    dataset_hash TEXT NOT NULL,
+                    metrics_json TEXT NOT NULL,
+                    passed INTEGER NOT NULL CHECK (passed IN (0, 1)),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (
+                        strategy_version_id, evaluator_version,
+                        dataset_name, dataset_version, dataset_hash
+                    )
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_strategy_evaluations_strategy
+                ON strategy_evaluations(strategy_version_id, created_at)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    status TEXT NOT NULL DEFAULT 'active' CHECK (
+                        status IN ('active', 'on_hold', 'completed', 'cancelled')
+                    ),
+                    target_date TEXT,
+                    goal_memory_id INTEGER REFERENCES structured_memories(id)
+                        ON DELETE SET NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plan_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL REFERENCES plans(id)
+                        ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    status TEXT NOT NULL DEFAULT 'todo' CHECK (
+                        status IN ('todo', 'doing', 'blocked', 'done', 'cancelled')
+                    ),
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    due_date TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plan_task_dependencies (
+                    task_id INTEGER NOT NULL REFERENCES plan_tasks(id)
+                        ON DELETE CASCADE,
+                    depends_on_task_id INTEGER NOT NULL REFERENCES plan_tasks(id)
+                        ON DELETE CASCADE,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (task_id, depends_on_task_id),
+                    CHECK (task_id != depends_on_task_id)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plan_blockers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL REFERENCES plan_tasks(id)
+                        ON DELETE CASCADE,
+                    description TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open' CHECK (
+                        status IN ('open', 'resolved')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    resolved_at TEXT
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS planning_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL REFERENCES plans(id)
+                        ON DELETE CASCADE,
+                    question TEXT NOT NULL,
+                    criteria_json TEXT NOT NULL,
+                    supersedes_decision_id INTEGER REFERENCES planning_decisions(id)
+                        ON DELETE SET NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS planning_decision_options (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    decision_id INTEGER NOT NULL REFERENCES planning_decisions(id)
+                        ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    scores_json TEXT NOT NULL,
+                    risks_json TEXT NOT NULL DEFAULT '[]',
+                    UNIQUE (decision_id, title)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS planning_decision_choices (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    decision_id INTEGER NOT NULL REFERENCES planning_decisions(id)
+                        ON DELETE CASCADE,
+                    selected_option_id INTEGER NOT NULL
+                        REFERENCES planning_decision_options(id),
+                    rationale TEXT,
+                    chosen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS planning_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER REFERENCES plans(id) ON DELETE CASCADE,
+                    decision_id INTEGER REFERENCES planning_decisions(id)
+                        ON DELETE CASCADE,
+                    memory_id INTEGER REFERENCES structured_memories(id)
+                        ON DELETE SET NULL,
+                    trace_id INTEGER REFERENCES experience_traces(id)
+                        ON DELETE SET NULL,
+                    note TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    CHECK ((plan_id IS NOT NULL) != (decision_id IS NOT NULL)),
+                    CHECK ((memory_id IS NOT NULL) != (trace_id IS NOT NULL))
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plan_proposals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    goal_text TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    generator TEXT NOT NULL DEFAULT 'user' CHECK (
+                        generator IN ('user', 'llm')
+                    ),
+                    replaces_plan_id INTEGER REFERENCES plans(id)
+                        ON DELETE SET NULL,
+                    goal_memory_id INTEGER REFERENCES structured_memories(id)
+                        ON DELETE SET NULL,
+                    goal_source_message_id INTEGER REFERENCES messages(id)
+                        ON DELETE SET NULL,
+                    missing_information_json TEXT NOT NULL DEFAULT '[]',
+                    uncertainties_json TEXT NOT NULL DEFAULT '[]',
+                    known_blockers_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'draft' CHECK (
+                        status IN ('draft', 'approved', 'rejected')
+                    ),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    approved_at TEXT,
+                    approval_message_id INTEGER REFERENCES messages(id)
+                        ON DELETE SET NULL
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plan_proposal_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    proposal_id INTEGER NOT NULL REFERENCES plan_proposals(id)
+                        ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL,
+                    milestone TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    priority INTEGER NOT NULL DEFAULT 0,
+                    due_date TEXT,
+                    UNIQUE (proposal_id, ordinal)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plan_proposal_dependencies (
+                    task_id INTEGER NOT NULL REFERENCES plan_proposal_tasks(id)
+                        ON DELETE CASCADE,
+                    depends_on_task_id INTEGER NOT NULL
+                        REFERENCES plan_proposal_tasks(id) ON DELETE CASCADE,
+                    PRIMARY KEY (task_id, depends_on_task_id),
+                    CHECK (task_id != depends_on_task_id)
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS planning_evidence_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER REFERENCES plans(id) ON DELETE CASCADE,
+                    decision_id INTEGER REFERENCES planning_decisions(id)
+                        ON DELETE CASCADE,
+                    proposal_id INTEGER REFERENCES plan_proposals(id)
+                        ON DELETE CASCADE,
+                    task_id INTEGER REFERENCES plan_tasks(id) ON DELETE CASCADE,
+                    memory_id INTEGER REFERENCES structured_memories(id)
+                        ON DELETE SET NULL,
+                    trace_id INTEGER REFERENCES experience_traces(id)
+                        ON DELETE SET NULL,
+                    knowledge_claim_id INTEGER REFERENCES knowledge_claims(id)
+                        ON DELETE SET NULL,
+                    inference_id INTEGER REFERENCES user_model_inferences(id)
+                        ON DELETE SET NULL,
+                    learning_candidate_id INTEGER REFERENCES learning_candidates(id)
+                        ON DELETE SET NULL,
+                    note TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    CHECK (
+                        (plan_id IS NOT NULL) + (decision_id IS NOT NULL) +
+                        (proposal_id IS NOT NULL) + (task_id IS NOT NULL) = 1
+                    ),
+                    CHECK (
+                        (memory_id IS NOT NULL) + (trace_id IS NOT NULL) +
+                        (knowledge_claim_id IS NOT NULL) + (inference_id IS NOT NULL) +
+                        (learning_candidate_id IS NOT NULL) = 1
+                    )
+                )
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS plan_task_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id INTEGER NOT NULL REFERENCES plan_tasks(id)
+                        ON DELETE CASCADE,
+                    previous_status TEXT,
+                    new_status TEXT NOT NULL,
+                    reason TEXT,
+                    evidence_link_id INTEGER REFERENCES planning_evidence_links(id)
+                        ON DELETE SET NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            plan_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(plans)")
+            }
+            for column, definition in {
+                "goal_text": "TEXT",
+                "replaces_plan_id": "INTEGER REFERENCES plans(id) ON DELETE SET NULL",
+                "superseded_by_plan_id": "INTEGER REFERENCES plans(id) ON DELETE SET NULL",
+                "source_proposal_id": "INTEGER REFERENCES plan_proposals(id) ON DELETE SET NULL",
+            }.items():
+                if column not in plan_columns:
+                    connection.execute(
+                        f"ALTER TABLE plans ADD COLUMN {column} {definition}"
+                    )
+            task_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(plan_tasks)")
+            }
+            if "milestone" not in task_columns:
+                connection.execute("ALTER TABLE plan_tasks ADD COLUMN milestone TEXT")
+            blocker_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(plan_blockers)")
+            }
+            if "certainty" not in blocker_columns:
+                connection.execute(
+                    """ALTER TABLE plan_blockers ADD COLUMN certainty TEXT NOT NULL
+                       DEFAULT 'uncertain' CHECK (certainty IN ('evidence', 'uncertain'))"""
+                )
+            if "evidence_link_id" not in blocker_columns:
+                connection.execute(
+                    """ALTER TABLE plan_blockers ADD COLUMN evidence_link_id INTEGER
+                       REFERENCES planning_evidence_links(id) ON DELETE SET NULL"""
+                )
+            connection.execute(
+                "UPDATE plans SET goal_text = title WHERE goal_text IS NULL"
+            )
+            connection.execute("""
+                INSERT INTO plan_task_events (task_id, previous_status, new_status, reason)
+                SELECT task.id, NULL, task.status, 'Status at Phase 12 migration'
+                FROM plan_tasks AS task
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM plan_task_events AS event WHERE event.task_id = task.id
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_plan_proposals_status
+                ON plan_proposals(status, created_at)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_plan_proposal_tasks_proposal
+                ON plan_proposal_tasks(proposal_id, ordinal)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_planning_evidence_links_targets
+                ON planning_evidence_links(plan_id, decision_id, proposal_id, task_id)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_plan_task_events_task
+                ON plan_task_events(task_id, created_at, id)
+            """)
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_plan_proposals_approval_message
+                ON plan_proposals(approval_message_id)
+                WHERE approval_message_id IS NOT NULL
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_plan_tasks_plan
+                ON plan_tasks(plan_id, status, priority)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_planning_decisions_plan
+                ON planning_decisions(plan_id, created_at)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_planning_evidence_plan
+                ON planning_evidence(plan_id, decision_id)
+            """)
+            # FTS5 is optional, matching the existing message-search fallback.
+            fts_exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'knowledge_chunk_fts'"
+            ).fetchone() is not None
+            try:
+                connection.execute("""
+                    CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunk_fts
+                    USING fts5(content, content='knowledge_chunks',
+                              content_rowid='id', tokenize='unicode61')
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS knowledge_chunks_fts_insert
+                    AFTER INSERT ON knowledge_chunks BEGIN
+                        INSERT INTO knowledge_chunk_fts(rowid, content)
+                        VALUES (new.id, new.content);
+                    END
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS knowledge_chunks_fts_delete
+                    AFTER DELETE ON knowledge_chunks BEGIN
+                        INSERT INTO knowledge_chunk_fts(
+                            knowledge_chunk_fts, rowid, content
+                        ) VALUES ('delete', old.id, old.content);
+                    END
+                """)
+                connection.execute("""
+                    CREATE TRIGGER IF NOT EXISTS knowledge_chunks_fts_update
+                    AFTER UPDATE OF content ON knowledge_chunks BEGIN
+                        INSERT INTO knowledge_chunk_fts(
+                            knowledge_chunk_fts, rowid, content
+                        ) VALUES ('delete', old.id, old.content);
+                        INSERT INTO knowledge_chunk_fts(rowid, content)
+                        VALUES (new.id, new.content);
+                    END
+                """)
+                if not fts_exists:
+                    connection.execute(
+                        "INSERT INTO knowledge_chunk_fts(knowledge_chunk_fts) "
+                        "VALUES ('rebuild')"
+                    )
+            except sqlite3.OperationalError as error:
+                if "fts5" not in str(error).casefold():
+                    raise
 
             structured_columns = {
                 row["name"]

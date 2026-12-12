@@ -2,14 +2,14 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 
-@dataclass
+@dataclass(frozen=True)
 class ToolSpec:
     name: str
     description: str
     parameters: Dict[str, Any]
     handler: Callable[..., Dict[str, Any]]
     domain: str = "general"
-    risk: str = "normal"
+    risk: Optional[str] = None
     keywords: List[str] = field(default_factory=list)
 
     def schema(self) -> Dict[str, Any]:
@@ -28,8 +28,13 @@ class ToolRegistry:
         self._tools: Dict[str, ToolSpec] = {}
 
     def register(self, spec: ToolSpec) -> None:
-        if spec.name:
-            self._tools[spec.name] = spec
+        if not isinstance(spec, ToolSpec) or not spec.name:
+            raise ValueError("A named ToolSpec is required")
+        if spec.risk not in {"normal", "confirm", "blocked"}:
+            raise ValueError("Tool risk must be explicitly classified")
+        if spec.name in self._tools:
+            raise ValueError(f"Tool is already registered: {spec.name}")
+        self._tools[spec.name] = spec
 
     def add(self, spec: ToolSpec) -> None:
         self.register(spec)
@@ -64,6 +69,8 @@ class ToolRegistry:
 
         selected = []
         for spec in self._tools.values():
+            if spec.risk == "blocked":
+                continue
             if spec.domain in domains:
                 selected.append(spec.schema())
             elif spec.risk == "blocked":

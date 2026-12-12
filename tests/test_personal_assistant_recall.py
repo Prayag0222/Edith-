@@ -81,7 +81,8 @@ class PersonalAssistantRecallTests(unittest.TestCase):
             "What is my preferred editor?"
         )
 
-        self.assertEqual(result[0], editor_memory)
+        expected = {**editor_memory, "semantic_score": None}
+        self.assertEqual(result[0], expected)
 
     def test_structured_memory_search_uses_whole_terms(self):
         service = MemoryService.__new__(MemoryService)
@@ -117,9 +118,10 @@ class PersonalAssistantRecallTests(unittest.TestCase):
             [old_memory, updated_memory]
         )
 
+        expected = {**updated_memory, "semantic_score": None}
         self.assertEqual(
             service.search_structured_memories("What is my preferred language?"),
-            [updated_memory],
+            [expected],
         )
 
 
