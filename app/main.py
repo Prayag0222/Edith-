@@ -4,6 +4,8 @@ import threading
 import logging
 import time
 from contextlib import ExitStack
+from pathlib import Path
+import psutil
 
 import webview
 
@@ -15,14 +17,18 @@ from app.core.commands import (
 from app.core.config import Settings
 from app.core.lifecycle import ApplicationLifecycle, SingleInstanceGuard
 from app.core.personality.manager import PersonalityManager
+from app.core.runtime_state import runtime_state
 from app.llm.model_manager import get_manager
 from app.ui.system_tray import EdithSystemTray
 from app.llm.client import OllamaClient
 from app.conversation.service import ConversationService
 from app.core.assistant import EdithAssistant
+from app.extensions.registry.manager import ExtensionManager
+from app.extensions.registry.capability_engine import CapabilityDiscoveryEngine
 from app.memory.service import MemoryService
 from app.memory.manager import MemoryManager
 from app.memory.workers.worker_manager import BackgroundMemoryWorker
+from app.tools.registry import registry as tool_registry
 
 from app.voice.tts import SpeechChunk, TextToSpeech
 from app.voice_v2.engine import VoiceEngine
@@ -165,9 +171,18 @@ def play_startup_greeting_once(
     return True
 
 
-# --------------------------------------------------
-# MAIN ASSISTANT LOOP
-# --------------------------------------------------
+def system_monitor(extension_manager, capability_engine, lifecycle):
+    while not lifecycle.is_shutting_down:
+        # Resource monitoring
+        cpu = psutil.cpu_percent(interval=1)
+        mem = psutil.virtual_memory().percent
+        runtime_state.update_resource_status(cpu, mem)
+
+        # Extension monitoring
+        for ext_id in extension_manager.registry.keys():
+            runtime_state.update_extension_status(ext_id, {"active": ext_id in extension_manager.loaded_extensions})
+
+        time.sleep(10)
 
 def run_assistant(
     edith,
@@ -497,8 +512,27 @@ def main():
     with ExitStack() as cleanup:
         cleanup.callback(instance_guard.close)
 
-        edith = EdithAssistant()
+        extension_manager = ExtensionManager(
+            str(Path(__file__).resolve().parent / "extensions"),
+            str(
+                Path(Settings.EDITH_DB_PATH).parent
+                / "extension_registry.json"
+            ),
+        )
+
+        capability_engine = CapabilityDiscoveryEngine(
+            tool_registry,
+            extension_manager,
+        )
+
+        edith = EdithAssistant(
+            extension_manager=extension_manager,
+            capability_engine=capability_engine,
+        )
         model_manager = get_manager()
+        # Ensure failover is initialized within the manager context
+        model_manager.state.inventory # Accessing inventory to trigger any potential lazy-init if needed
+
         memory = MemoryService()
         llm = OllamaClient(edith, memory_service=memory)
         personality = PersonalityManager(structured_memory_service=memory.structured_memory)
@@ -590,6 +624,22 @@ def main():
         print("Say 'exit' to stop VESPER.\n")
 
         greeting_played = threading.Event()
+
+        # ----------------------------------------------
+        # START SYSTEM MONITOR
+        # ----------------------------------------------
+
+        system_monitor_thread = threading.Thread(
+            target=system_monitor,
+            args=(
+                extension_manager,
+                capability_engine,
+                lifecycle,
+            ),
+            name="EDITH-System-Monitor",
+            daemon=True,
+        )
+        system_monitor_thread.start()
 
         # ----------------------------------------------
         # START ASSISTANT THREAD

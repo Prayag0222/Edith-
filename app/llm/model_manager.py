@@ -18,6 +18,8 @@ This module deliberately performs NO automatic fallback.
 import json
 import logging
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,7 +28,9 @@ from app.core.config import settings
 from app.core.runtime_state import (
     ModelDescriptor,
     RuntimeStateManager,
+    runtime_state,
 )
+from app.llm.provider_recovery import provider_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +47,29 @@ class ModelSwitchError(Exception):
 
 
 class ModelManager:
-    def __init__(self, state: RuntimeStateManager | None = None):
-        self.state = state or RuntimeStateManager()
+    def __init__(self, state: RuntimeStateManager | None = None, *, allow_injected_state: bool = False):
+        """Build the manager over the ONE authoritative runtime state.
+
+        Production callers must use the shared singleton. A `RuntimeStateManager`
+        may only be supplied when `allow_injected_state=True`, which unit tests
+        use to observe state on an isolated instance; supplying state without
+        that flag raises so that split authority cannot be rebuilt by accident.
+        """
+
+        if state is not None and not allow_injected_state:
+            raise ValueError(
+                "ModelManager must own the authoritative runtime_state "
+                "singleton. Pass allow_injected_state=True only in unit tests."
+            )
+        # The core singleton is the sole owner of runtime state.
+        self.state = state if state is not None else runtime_state
+        # Serializes switch *decisions* only. Network probes and inference
+        # happen outside this lock; the runtime-state lock is never held here.
+        self._switch_lock = threading.RLock()
+        # Short-lived probe cache so "which models are available" does not
+        # issue a fresh network round trip for every provider on every call.
+        self._probe_cache: dict[str, tuple[float, bool]] = {}
+        self._probe_ttl_seconds = 5.0
         self._discover_inventory()
         self._select_default()
 
@@ -56,60 +81,93 @@ class ModelManager:
         """Register every model that is actually configured.
 
         Only providers with usable credentials or a reachable local endpoint
-        become configured models. Nothing here invents credentials.
+        become configured models. Nothing here invents credentials, and
+        re-discovery never discards health/verification learned at runtime.
         """
 
+        from app.llm.provider_manager import provider_manager
+        from app.llm.model_catalog import model_catalog
+
+        def register(descriptor: ModelDescriptor) -> None:
+            existing = self.state.get(descriptor.key)
+            if existing is not None:
+                descriptor = ModelDescriptor(
+                    provider=descriptor.provider,
+                    model=descriptor.model,
+                    display_name=descriptor.display_name,
+                    local=descriptor.local,
+                    configured=True,
+                    installed=existing.installed,
+                    authenticated=existing.authenticated,
+                    reachable=existing.reachable,
+                    inference_verified=existing.inference_verified,
+                )
+            self.state.register(descriptor)
+
+        # Register providers
+        provider_manager.register_provider("ollama")
+        provider_manager.register_provider("groq")
+        provider_manager.register_provider("gemini")
+
         ollama_model = settings.OLLAMA_MODEL.strip()
-        if ollama_model:
-            self.state.register(ModelDescriptor(
+        if ollama_model and provider_manager.is_provider_enabled("ollama"):
+            # `installed` stays False until a probe actually finds the tag
+            # pulled locally; `authenticated` is meaningless for a local engine.
+            descriptor = ModelDescriptor(
                 provider="ollama",
                 model=ollama_model,
                 display_name=f"{ollama_model} (local)",
                 local=True,
-            ))
+            )
+            register(descriptor)
+            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True})
 
         online_base = settings.ONLINE_API_BASE_URL.strip()
         online_key = settings.ONLINE_API_KEY.strip()
         online_model = settings.ONLINE_MODEL.strip()
-        if online_base and online_key and online_model:
-            self.state.register(ModelDescriptor(
+        if online_base and online_key and online_model and provider_manager.is_provider_enabled("groq"):
+            # Credentials present means *configured*, never *installed*: a
+            # cloud model is not local model files. `authenticated` is only set
+            # after the provider acknowledges the credential.
+            descriptor = ModelDescriptor(
                 provider="groq",
                 model=online_model,
                 display_name=f"{online_model} (Groq)",
                 local=False,
-            ))
+            )
+            register(descriptor)
+            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True, "tool_calling": True})
 
         gemini_key = settings.GEMINI_API_KEY.strip()
         gemini_model = settings.GEMINI_MODEL.strip()
-        if gemini_key and gemini_model:
-            self.state.register(ModelDescriptor(
+        if gemini_key and gemini_model and provider_manager.is_provider_enabled("gemini"):
+            descriptor = ModelDescriptor(
                 provider="gemini",
                 model=gemini_model,
                 display_name=f"{gemini_model} (Gemini)",
                 local=False,
-            ))
+            )
+            register(descriptor)
+            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True, "vision": True})
 
     def _select_default(self) -> None:
         """Pick the startup model without ever falling back silently.
 
         Preference order: local Ollama if it is reachable, otherwise the first
-        configured online provider. If neither is available, the local model is
-        still registered as active so VESPER can report the failure honestly
-        rather than pretending a provider is running.
+        configured online provider that passes a live probe. If nothing is
+        reachable, no model is advertised as active; the client still reports
+        the honest local failure instead of pretending a provider is running.
         """
 
-        local = self.state.inventory.get("ollama:" + settings.OLLAMA_MODEL)
-        if local and self._probe_ollama(settings.OLLAMA_MODEL):
+        local = self.state.get("ollama:" + settings.OLLAMA_MODEL)
+        if local and self.is_available(local, fresh=True):
             self.state.set_active(local)
             return
 
         for descriptor in self.state.configured_models():
-            if not descriptor.local:
+            if not descriptor.local and self.is_available(descriptor, fresh=True):
                 self.state.set_active(descriptor)
                 return
-
-        if local:
-            self.state.set_active(local)
 
     # --------------------------------------------------------------
     # Availability probes (verification only, never a route change)
@@ -118,24 +176,52 @@ class ModelManager:
     def _probe_ollama(self, model: str) -> bool:
         """True when Ollama is reachable AND the requested model is present."""
 
+        reachable, installed = self._probe_ollama_detail(model)
+        key = f"ollama:{model.strip()}"
+        self.state.note_probe_result(
+            "ollama",
+            key,
+            reachable=reachable,
+            installed=installed,
+            authenticated=True,
+        )
+        return reachable and installed
+
+    def _probe_ollama_detail(self, model: str) -> tuple[bool, bool]:
+        """Return (reachable, installed) for the local Ollama endpoint.
+
+        Reachability and installation are separated here so that "Ollama
+        answered" and "the requested tag is present locally" are two distinct
+        facts and reportable as such.
+        """
+
         try:
             with urllib.request.urlopen(
                 f"{settings.OLLAMA_BASE_URL}/api/tags", timeout=3
             ) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-            return False
+            return False, False
 
         wanted = model.strip().lower()
         for entry in payload.get("models") or []:
             name = str(entry.get("name", "")).strip().lower()
             base = name.split(":", 1)[0]
             if name == wanted or base == wanted.split(":", 1)[0]:
-                return True
-        return wanted in {str(m.get("name", "")).lower() for m in payload.get("models", [])}
+                return True, True
+        names = {str(m.get("name", "")).lower() for m in payload.get("models", [])}
+        if wanted in names:
+            return True, True
+        # Endpoint answered, but the requested tag is not present locally.
+        return True, False
 
     def _probe_groq(self) -> bool:
-        """Credential check plus a minimal models listing request."""
+        """Credential check plus a minimal models listing request.
+
+        A 401/403 means the credentials are present but not *authenticated*;
+        only a successful listing sets `authenticated`. Any 2xx also implies the
+        provider is reachable. Cloud probes never set `installed`.
+        """
 
         if not (
             settings.ONLINE_API_BASE_URL.strip()
@@ -152,11 +238,27 @@ class ModelManager:
             },
             method="GET",
         )
+        authenticated = False
+        reachable = False
+        error = None
         try:
             with urllib.request.urlopen(request, timeout=settings.ONLINE_TIMEOUT_SECONDS):
-                return True
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return False
+                authenticated = True
+                reachable = True
+        except urllib.error.HTTPError as exc:
+            # Endpoint answered but rejected the credential or mapping.
+            reachable = True
+            error = f"HTTP {exc.code}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            error = type(exc).__name__
+        self.state.note_probe_result(
+            "groq",
+            f"groq:{settings.ONLINE_MODEL.strip()}",
+            reachable=reachable,
+            authenticated=authenticated,
+            error=error,
+        )
+        return reachable and authenticated
 
     def _probe_gemini(self) -> bool:
         """Credential check plus a minimal models listing request."""
@@ -175,22 +277,71 @@ class ModelManager:
             },
             method="GET",
         )
+        authenticated = False
+        reachable = False
+        error = None
         try:
             with urllib.request.urlopen(request, timeout=settings.GEMINI_TIMEOUT_SECONDS):
-                return True
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return False
+                authenticated = True
+                reachable = True
+        except urllib.error.HTTPError as exc:
+            reachable = True
+            error = f"HTTP {exc.code}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            error = type(exc).__name__
+        self.state.note_probe_result(
+            "gemini",
+            f"gemini:{settings.GEMINI_MODEL.strip()}",
+            reachable=reachable,
+            authenticated=authenticated,
+            error=error,
+        )
+        return reachable and authenticated
 
-    def is_available(self, descriptor: ModelDescriptor) -> bool:
-        """Verify that *descriptor* can actually serve a request right now."""
+    def is_available(self, descriptor: ModelDescriptor, *, fresh: bool = True) -> bool:
+        """Verify that *descriptor* can actually serve a request right now.
+
+        Reachability is compared against the authoritative inventory entry, and
+        cached for a few seconds only for repeated reporting calls
+        (`fresh=False`), so a model switch never trusts a stale probe.
+        """
+
+        key = descriptor.key
+        now = time.time()
+        if not fresh:
+            cached = self._probe_cache.get(key)
+            if cached and now - cached[0] < self._probe_ttl_seconds:
+                return cached[1]
 
         if descriptor.provider == "ollama":
-            return self._probe_ollama(descriptor.model)
-        if descriptor.provider == "groq":
-            return self._probe_groq()
-        if descriptor.provider == "gemini":
-            return self._probe_gemini()
-        return False
+            ok = self._probe_ollama(descriptor.model)
+        elif descriptor.provider == "groq":
+            ok = self._probe_groq()
+        elif descriptor.provider == "gemini":
+            ok = self._probe_gemini()
+        else:
+            ok = False
+
+        self._probe_cache[key] = (now, ok)
+        return ok
+
+    def note_inference_result(
+        self,
+        provider: str,
+        model: str,
+        *,
+        ok: bool,
+        error: str | None = None,
+    ) -> None:
+        """Record a completed request outcome for authoritative state.
+
+        Called by the LLM clients after execution, never instead of it. This
+        marks inference-verified state and provider health from real traffic.
+        """
+
+        self.state.note_inference_result(
+            provider, f"{provider}:{model}", ok=ok, error=error
+        )
 
     # --------------------------------------------------------------
     # Resolution
@@ -275,54 +426,61 @@ class ModelManager:
     def switch(self, request: str) -> dict:
         """Resolve, verify, and apply a model switch.
 
-        Returns a report dict. On any failure the active model is untouched.
+        The switch decision is serialized by `_switch_lock` so concurrent
+        requests cannot interleave and leave a half-applied state. Network
+        probing happens without holding that lock; only the final in-memory
+        state replacement is atomic, and it happens solely after the target is
+        confirmed reachable. Any failure leaves the active model untouched.
         """
 
-        try:
-            target = self.resolve(request)
-        except ModelSwitchError as error:
-            return {
-                "ok": False,
-                "stage": "resolve",
-                "message": str(error),
-                "active": self.describe_active(),
-            }
+        with self._switch_lock:
+            try:
+                target = self.resolve(request)
+            except ModelSwitchError as error:
+                return {
+                    "ok": False,
+                    "stage": "resolve",
+                    "message": str(error),
+                    "active": self.describe_active(),
+                }
 
-        if self.state.active is not None and target.key == self.state.active.key:
+            if self.state.active is not None and target.key == self.state.active.key:
+                return {
+                    "ok": True,
+                    "stage": "already-active",
+                    "message": (
+                        f"I'm already running on {target.model}. No change needed."
+                    ),
+                    "active": self.describe_active(),
+                }
+
+            if not self.is_available(target, fresh=True):
+                label = PROVIDER_LABELS.get(target.provider, target.provider)
+                return {
+                    "ok": False,
+                    "stage": "verify",
+                    "message": (
+                        f"I can't reach {label} ({target.model}) right now, so I've "
+                        f"stayed on {self.active_model_name()}. Would you like to try "
+                        "another model?"
+                    ),
+                    "active": self.describe_active(),
+                }
+
+            # Atomic promotion; previous is preserved by the state manager.
+            self.state.set_active(target)
             return {
                 "ok": True,
-                "stage": "already-active",
+                "stage": "switched",
                 "message": (
-                    f"I'm already running on {target.model}. No change needed."
+                    f"Switched to {target.model} on {target.provider} "
+                    f"({'local' if target.local else 'cloud'})."
+                ),
+                "previous": (
+                    prev.model if (prev := self.state.get_previous()) is not None else None
                 ),
                 "active": self.describe_active(),
             }
-
-        if not self.is_available(target):
-            label = PROVIDER_LABELS.get(target.provider, target.provider)
-            return {
-                "ok": False,
-                "stage": "verify",
-                "message": (
-                    f"I can't reach {label} ({target.model}) right now, so I've "
-                    f"stayed on {self.active_model_name()}. Would you like to try "
-                    "another model?"
-                ),
-                "active": self.describe_active(),
-            }
-
-        previous = self.state.active
-        self.state.set_active(target)
-        return {
-            "ok": True,
-            "stage": "switched",
-            "message": (
-                f"Switched to {target.model} on {target.provider} "
-                f"({'local' if target.local else 'cloud'})."
-            ),
-            "previous": previous.model if previous else None,
-            "active": self.describe_active(),
-        }
 
     def switch_previous(self) -> dict:
         """Return to the model active before the last successful switch."""
@@ -355,21 +513,32 @@ class ModelManager:
         return f"I'm running {model} via {provider}, {where}."
 
     def describe_available(self) -> str:
+        from app.llm.model_catalog import model_catalog
         models = self.state.configured_models()
         if not models:
             return "No models are configured."
         listed = []
         for descriptor in models:
-            status = "available" if self.is_available(descriptor) else "unavailable"
+            # Reporting uses the cached/last-known reachability so a status
+            # question does not burn a fresh round trip per provider.
+            ok = self.is_available(descriptor, fresh=False)
             where = "local" if descriptor.local else "cloud"
+            capabilities = model_catalog.get_capabilities(descriptor.key)
+            cap_str = f", capabilities: {', '.join(capabilities.keys())}" if capabilities else ""
             listed.append(
-                f"{descriptor.model} ({descriptor.provider}, {where}, {status})"
+                f"{descriptor.model} ({descriptor.provider}, {where}, "
+                f"{'available' if ok else 'unavailable'}{cap_str})"
             )
         active = self.active_model_name()
         return (
             "Configured models: " + "; ".join(listed)
             + f". Currently active: {active}."
         )
+
+    def describe_runtime(self) -> dict:
+        """Structured runtime view from the authoritative state manager."""
+
+        return self.state.describe()
 
 
 manager = None  # populated by initialize()

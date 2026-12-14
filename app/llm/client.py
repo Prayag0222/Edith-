@@ -9,6 +9,7 @@ from contextlib import contextmanager
 
 from app.core.config import settings
 from app.core.personality.manager import PersonalityManager
+from app.core.runtime_state import runtime_state
 from app.llm.model_manager import ModelManager, get_manager
 from llm.online_client import OnlineLLMClient
 from app.tools.registry import get_tool_schemas, execute_tool
@@ -430,8 +431,17 @@ SELF-DESCRIPTION
                         active_provider,
                         active_model,
                     )
+                    model_manager.note_inference_result(
+                        active_provider, active_model, ok=True
+                    )
                     return
             except Exception as exc:
+                model_manager.note_inference_result(
+                    active_provider,
+                    active_model,
+                    ok=False,
+                    error=type(exc).__name__,
+                )
                 if online_received:
                     logger.warning(
                         "%s stream failed after output started; "
@@ -616,11 +626,20 @@ SELF-DESCRIPTION
             if not received_content:
                 yield "I couldn't generate a response."
 
-        except (urllib.error.URLError, TimeoutError):
+            if received_content:
+                model_manager.note_inference_result("ollama", active_model, ok=True)
+
+        except (urllib.error.URLError, TimeoutError) as exc:
+            model_manager.note_inference_result(
+                "ollama", active_model, ok=False, error=type(exc).__name__
+            )
             if not received_content:
                 yield "My local AI engine is currently unavailable."
 
-        except (RuntimeError, json.JSONDecodeError, KeyError, TypeError):
+        except (RuntimeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            model_manager.note_inference_result(
+                "ollama", active_model, ok=False, error=type(exc).__name__
+            )
             if not received_content:
                 yield "I encountered an error processing the local AI response."
 

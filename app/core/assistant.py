@@ -1,14 +1,36 @@
 from app.core.personality.identity import VESPER_IDENTITY
+from app.core.runtime_state import runtime_state
 from datetime import datetime, timezone
 import time
+import logging
+import re
+
+logger = logging.getLogger(__name__)
 
 
 class VesperAssistant:
-    def __init__(self):
+    """VESPER's core conversational interface.
+
+    Integrates memory, runtime state, and inference while enforcing
+    security boundaries and component isolation.
+    """
+
+    def __init__(
+        self,
+        extension_manager=None,
+        capability_engine=None,
+        memory_service=None,
+        runtime_state_manager=None,
+    ):
         self.name = "VESPER"
         self.creator = "Prayag"
         self.administrator = "Prayag"
         self.identity = VESPER_IDENTITY
+        self.extension_manager = extension_manager
+        self.capability_engine = capability_engine
+        # Injected dependencies for testability and explicit integration
+        self.memory_service = memory_service
+        self.runtime_state = runtime_state_manager or runtime_state
 
     def get_identity(self):
         return {
@@ -17,14 +39,43 @@ class VesperAssistant:
             "administrator": self.administrator,
         }
 
+    def get_memory_context(self, user_input: str) -> str:
+        """Centralized and secured memory context retrieval."""
+        if not self.memory_service:
+            return "Memory service unavailable."
+        try:
+            return self.memory_service.get_context(user_input)
+        except Exception as e:
+            logger.warning(f"Memory retrieval failed: {e}")
+            return "Memory lookup temporarily unavailable."
+
     def get_self_description(self):
-        # Dynamically include active model info in self-description.
-        from app.core.runtime_state import runtime_state
+        """Dynamically include active model info in self-description."""
+        active_model = self.runtime_state.active_model()
         return (
-            f"I am {self.name}, a personal AI assistant"
-            f" powered by {runtime_state.active_model()}."
-            f" I was created and administered by {self.creator}."
+            f"I am {self.name}, a personal AI assistant "
+            f"powered by {active_model}. "
+            f"I was created and administered by {self.creator}."
         )
+
+    def get_runtime_info(self) -> dict:
+        """Structured runtime view from the authoritative state manager."""
+        return self.runtime_state.describe()
+
+    def check_capability(self, capability: str) -> bool:
+        """Check if VESPER has the requested capability."""
+        if self.capability_engine:
+            return self.capability_engine.check_capability_exists(capability)
+        return False
+
+    def _sanitize_error_for_logging(self, error: Exception) -> str:
+        """Remove sensitive data from error messages before logging."""
+        error_str = str(error)
+        # Redact common credential patterns
+        error_str = re.sub(r'(api[_-]?key|token|secret|password)["\']?\s*[:=]\s*["\']?\w+',
+                          r'\1="[REDACTED]"', error_str, flags=re.IGNORECASE)
+        error_str = re.sub(r'Bearer\s+\w+', 'Bearer [REDACTED]', error_str)
+        return error_str
 
     def respond_stream(
         self,
@@ -36,19 +87,19 @@ class VesperAssistant:
         started_monotonic = time.perf_counter()
         started_at = datetime.now(timezone.utc).isoformat()
         conversation.wait_for_persistence()
-        memory_context = conversation.memory_service.get_context(
-            user_input
-        )
+
+        # Use injected memory service for consistent context retrieval
+        memory_context = self.get_memory_context(user_input)
 
         source_reference = conversation.add_user_message(user_input)
         messages = conversation.build_messages()
         assistant_reference = None
 
         response_parts = []
-
         response_status = "failed"
         task_outcome = "unknown"
         error_type = None
+
         try:
             for chunk in llm.generate_stream(
                 messages,
@@ -61,6 +112,8 @@ class VesperAssistant:
         except Exception as error:
             response_status = "failed"
             error_type = type(error).__name__
+            sanitized = self._sanitize_error_for_logging(error)
+            logger.error(f"LLM generation failed: {sanitized}")
             raise
         finally:
             ended_at = datetime.now(timezone.utc).isoformat()
