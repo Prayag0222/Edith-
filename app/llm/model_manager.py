@@ -30,6 +30,7 @@ from app.core.runtime_state import (
     RuntimeStateManager,
     runtime_state,
 )
+from app.llm.provider_recovery import provider_recovery
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,9 @@ class ModelManager:
         re-discovery never discards health/verification learned at runtime.
         """
 
+        from app.llm.provider_manager import provider_manager
+        from app.llm.model_catalog import model_catalog
+
         def register(descriptor: ModelDescriptor) -> None:
             existing = self.state.get(descriptor.key)
             if existing is not None:
@@ -100,40 +104,51 @@ class ModelManager:
                 )
             self.state.register(descriptor)
 
+        # Register providers
+        provider_manager.register_provider("ollama")
+        provider_manager.register_provider("groq")
+        provider_manager.register_provider("gemini")
+
         ollama_model = settings.OLLAMA_MODEL.strip()
-        if ollama_model:
+        if ollama_model and provider_manager.is_provider_enabled("ollama"):
             # `installed` stays False until a probe actually finds the tag
             # pulled locally; `authenticated` is meaningless for a local engine.
-            register(ModelDescriptor(
+            descriptor = ModelDescriptor(
                 provider="ollama",
                 model=ollama_model,
                 display_name=f"{ollama_model} (local)",
                 local=True,
-            ))
+            )
+            register(descriptor)
+            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True})
 
         online_base = settings.ONLINE_API_BASE_URL.strip()
         online_key = settings.ONLINE_API_KEY.strip()
         online_model = settings.ONLINE_MODEL.strip()
-        if online_base and online_key and online_model:
+        if online_base and online_key and online_model and provider_manager.is_provider_enabled("groq"):
             # Credentials present means *configured*, never *installed*: a
             # cloud model is not local model files. `authenticated` is only set
             # after the provider acknowledges the credential.
-            register(ModelDescriptor(
+            descriptor = ModelDescriptor(
                 provider="groq",
                 model=online_model,
                 display_name=f"{online_model} (Groq)",
                 local=False,
-            ))
+            )
+            register(descriptor)
+            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True, "tool_calling": True})
 
         gemini_key = settings.GEMINI_API_KEY.strip()
         gemini_model = settings.GEMINI_MODEL.strip()
-        if gemini_key and gemini_model:
-            register(ModelDescriptor(
+        if gemini_key and gemini_model and provider_manager.is_provider_enabled("gemini"):
+            descriptor = ModelDescriptor(
                 provider="gemini",
                 model=gemini_model,
                 display_name=f"{gemini_model} (Gemini)",
                 local=False,
-            ))
+            )
+            register(descriptor)
+            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True, "vision": True})
 
     def _select_default(self) -> None:
         """Pick the startup model without ever falling back silently.
@@ -462,8 +477,7 @@ class ModelManager:
                     f"({'local' if target.local else 'cloud'})."
                 ),
                 "previous": (
-                    self.state.get_previous().model
-                    if self.state.get_previous() else None
+                    prev.model if (prev := self.state.get_previous()) is not None else None
                 ),
                 "active": self.describe_active(),
             }
@@ -499,6 +513,7 @@ class ModelManager:
         return f"I'm running {model} via {provider}, {where}."
 
     def describe_available(self) -> str:
+        from app.llm.model_catalog import model_catalog
         models = self.state.configured_models()
         if not models:
             return "No models are configured."
@@ -508,9 +523,11 @@ class ModelManager:
             # question does not burn a fresh round trip per provider.
             ok = self.is_available(descriptor, fresh=False)
             where = "local" if descriptor.local else "cloud"
+            capabilities = model_catalog.get_capabilities(descriptor.key)
+            cap_str = f", capabilities: {', '.join(capabilities.keys())}" if capabilities else ""
             listed.append(
                 f"{descriptor.model} ({descriptor.provider}, {where}, "
-                f"{'available' if ok else 'unavailable'})"
+                f"{'available' if ok else 'unavailable'}{cap_str})"
             )
         active = self.active_model_name()
         return (

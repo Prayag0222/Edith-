@@ -1,6 +1,7 @@
 import sqlite3
 import threading
 from pathlib import Path
+from contextlib import contextmanager
 
 from app.core.config import settings
 
@@ -1030,5 +1031,16 @@ def initialize_database():
 
     try:
         _initialize_schema(connection)
+    finally:
+        connection.close()
+
+
+@contextmanager
+def connection_context():
+    """Context manager for database connections to ensure proper cleanup."""
+    connection = _open_connection()
+    try:
+        _initialize_schema(connection)
+        yield connection
     finally:
         connection.close()

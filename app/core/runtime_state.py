@@ -66,6 +66,20 @@ class ProviderHealth:
 
 
 @dataclass
+class SystemStatus:
+    cpu_percent: float = 0.0
+    memory_percent: float = 0.0
+    process_status: str = "unknown"
+
+    def snapshot(self) -> dict:
+        return {
+            "cpu_percent": self.cpu_percent,
+            "memory_percent": self.memory_percent,
+            "process_status": self.process_status,
+        }
+
+
+@dataclass
 class RuntimeStateManager:
     """Authoritative record of VESPER's current inference configuration.
 
@@ -78,6 +92,8 @@ class RuntimeStateManager:
     previous: ModelDescriptor | None = None
     inventory: dict[str, ModelDescriptor] = field(default_factory=dict)
     provider_health: dict[str, ProviderHealth] = field(default_factory=dict)
+    system_resource_status: dict[str, float] = field(default_factory=dict)
+    extension_status: dict[str, dict] = field(default_factory=dict)
     last_switch_at: float | None = None
     _lock: threading.RLock = field(
         default_factory=threading.RLock, repr=False, compare=False
@@ -238,6 +254,21 @@ class RuntimeStateManager:
                     self.previous = updated
 
     # --------------------------------------------------------------
+    # System Status
+    # --------------------------------------------------------------
+
+    def update_resource_status(self, cpu_percent: float, memory_percent: float) -> None:
+        with self._lock:
+            self.system_resource_status = {
+                "cpu_percent": cpu_percent,
+                "memory_percent": memory_percent,
+            }
+
+    def update_extension_status(self, extension_id: str, status: dict) -> None:
+        with self._lock:
+            self.extension_status[extension_id] = status
+
+    # --------------------------------------------------------------
     # Reporting
     # --------------------------------------------------------------
 
@@ -275,6 +306,8 @@ class RuntimeStateManager:
                 classification(m) for m in self.configured_models()
             ],
             "provider_health": self.provider_snapshot(),
+            "system_resources": self.system_resource_status,
+            "extensions": self.extension_status,
             "is_local": self.is_local(),
             "last_switch_at": self.last_switch_at,
         }
