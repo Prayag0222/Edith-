@@ -1,5 +1,6 @@
 import ctypes
 import datetime
+import logging
 import os
 import shutil
 import subprocess
@@ -7,6 +8,9 @@ import urllib.parse
 import webbrowser
 import importlib
 import threading
+from app.tools.app_discovery import resolve_application
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_dict(ok: bool, **values):
@@ -71,60 +75,31 @@ def get_active_window_title():
 def open_application(app_name: str):
     raw_name = str(app_name).strip()
     name = raw_name.lower()
+    logger.info(f"Attempting to open application: {name}")
     if not name:
         return _safe_dict(False, error="Application name is required")
-    aliases = {
-        "vscode": ["code", "Code.exe"],
-        "vs code": ["code", "Code.exe"],
-        "code": ["code", "Code.exe"],
-        "chrome": ["chrome", "chrome.exe"],
-        "edge": ["msedge", "msedge.exe"],
-        "notepad": ["notepad.exe", "notepad"],
-        "calculator": ["calc.exe", "calculator"],
-        "explorer": ["explorer.exe"],
-        "terminal": ["wt.exe", "cmd.exe"],
-        "spotify": ["spotify", "spotify.exe"],
-    }
-    relative_paths = {
-        "vscode": [
-            ("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"),
-        ],
-        "chrome": [
-            ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
-            ("PROGRAMFILES(X86)", r"Google\Chrome\Application\chrome.exe"),
-            ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
-        ],
-        "edge": [
-            ("PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
-            ("PROGRAMFILES(X86)", r"Microsoft\Edge\Application\msedge.exe"),
-        ],
-        "spotify": [
-            ("LOCALAPPDATA", r"Microsoft\WindowsApps\Spotify.exe"),
-        ],
-    }
-    expanded = []
-    for candidate in aliases.get(name, [raw_name]):
-        candidate = os.path.expandvars(str(candidate))
-        candidate = str(candidate).replace("~", str(os.path.expanduser("~")))
-        resolved = shutil.which(candidate) if not os.path.isabs(candidate) else candidate
-        if resolved:
-            expanded.append(resolved)
-        elif os.path.isfile(candidate):
-            expanded.append(candidate)
-    for environment_name, relative_path in relative_paths.get(name, []):
-        environment_value = os.getenv(environment_name)
-        if environment_value:
-            candidate = os.path.join(environment_value, relative_path)
-            if os.path.isfile(candidate):
-                expanded.append(candidate)
-    expanded = list(dict.fromkeys(expanded))
-    try:
-        for executable in expanded:
-            subprocess.Popen([executable], shell=False)
-            return _safe_dict(True, app=name, executable=executable)
-    except Exception as exc:
-        return _safe_dict(False, app=name, error=str(exc))
-    return _safe_dict(False, app=name, error="Application was not found")
+
+    resolved_app = resolve_application(name)
+
+    if resolved_app:
+        try:
+            logger.info(f"Launching {name} via {resolved_app.executable}")
+            subprocess.Popen([resolved_app.executable], shell=False)
+            return _safe_dict(True, app=name, executable=resolved_app.executable)
+        except Exception as exc:
+            logger.error(f"Error launching {name}: {exc}")
+            return _safe_dict(False, app=name, error=str(exc))
+
+    # Fallback to system path resolution if discovery failed
+    fallback_path = shutil.which(name)
+    if fallback_path:
+        try:
+            subprocess.Popen([fallback_path], shell=False)
+            return _safe_dict(True, app=name, executable=fallback_path)
+        except Exception as exc:
+            return _safe_dict(False, app=name, error=str(exc))
+
+    return _safe_dict(False, app=name, error=f"Application '{name}' was not found via dynamic discovery")
 
 
 def control_volume(action: str, steps: int = 5):

@@ -1,0 +1,12 @@
+{
+    "timestamp": 1797315372.1005886,
+    "objective": "Open Notepad",
+    "tool_calls": [
+        "open_application"
+    ],
+    "results": [
+        ""
+    ],
+    "success": true,
+    "metadata": {}
+}

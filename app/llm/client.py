@@ -12,6 +12,8 @@ from app.core.personality.manager import PersonalityManager
 from app.core.runtime_state import runtime_state
 from app.llm.model_manager import ModelManager, get_manager
 from llm.online_client import OnlineLLMClient
+from app.tools.contracts import ToolCall, ToolResult
+# ...
 from app.tools.registry import get_tool_schemas, execute_tool
 from app.tools.orchestrator import ToolOrchestrator
 from app.tools.registry import registry, orchestrator
@@ -350,14 +352,24 @@ SELF-DESCRIPTION
         executed_tool_results = {}
         browser_action_executed = False
 
-        def execute_tool_once(name, arguments):
+        def execute_tool_once(call: ToolCall):
             nonlocal browser_action_executed
+            name = call.tool_name
+            arguments = call.arguments
             key = (
                 name,
                 json.dumps(arguments, sort_keys=True, ensure_ascii=False),
             )
             if key not in executed_tool_results:
-                executed_tool_results[key] = execute_tool(name, arguments)
+                raw_result = execute_tool(name, arguments)
+                parsed = json.loads(raw_result)
+                executed_tool_results[key] = ToolResult(
+                    call_id=call.call_id,
+                    tool_name=name,
+                    success=parsed.get("ok", False),
+                    output=parsed.get("result", parsed.get("error", "")),
+                    error=None if parsed.get("ok") else parsed.get("error", "unknown error"),
+                )
                 if name in {
                     "google_search", "play_youtube", "search_youtube",
                     "open_url", "open_website",
@@ -596,10 +608,31 @@ SELF-DESCRIPTION
                             )
                         ) or browser_action_executed:
                             continue
-                    result = execute_tool_once(name, arguments)
+
+                    # Normalize call to ToolCall contract
+                    tool_call = ToolCall(
+                        call_id=call.get("id", ""),
+                        tool_name=name,
+                        arguments=arguments,
+                        provider="ollama"
+                    )
+
+                    # Execute using Orchestrator (Orchestrator uses contracts)
+                    result_dict = execute_tool(tool_call.tool_name, tool_call.arguments)
+                    result = json.loads(result_dict)
+
+                    # Normalize result to ToolResult contract
+                    tool_result = ToolResult(
+                        call_id=tool_call.call_id,
+                        tool_name=tool_call.tool_name,
+                        success=result.get("ok", False),
+                        output=result.get("result", result.get("error", ""))
+                    )
+
                     chat_messages.append({
                         "role": "tool",
-                        "content": result,
+                        "tool_call_id": tool_result.call_id,
+                        "content": json.dumps({"success": tool_result.success, "output": tool_result.output}),
                     })
 
                 chat_messages.append({

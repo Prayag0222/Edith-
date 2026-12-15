@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional
-
+import json
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -11,6 +11,70 @@ class ToolSpec:
     domain: str = "general"
     risk: Optional[str] = None
     keywords: List[str] = field(default_factory=list)
+
+    def validate_arguments(self, arguments: Dict[str, Any]) -> None:
+        """Centralized validation of arguments against parameters schema."""
+        schema = self.parameters
+        props = schema.get("properties", {})
+        required = schema.get("required", [])
+
+        # Check for unknown arguments
+        if not schema.get("additionalProperties", True):
+            for arg_name in arguments:
+                if arg_name not in props:
+                    raise ValueError(f"Unknown argument: {arg_name}")
+
+        # Check for required arguments
+        for req_name in required:
+            if req_name not in arguments:
+                raise ValueError(f"Missing required argument: {req_name}")
+
+        # Recursive validation function
+        def validate_node(node_schema: Dict[str, Any], value: Any, path: str):
+            # Type validation
+            expected_type = node_schema.get("type")
+            if expected_type:
+                type_map = {"string": str, "integer": int, "boolean": bool, "object": dict, "array": list, "number": (int, float)}
+                py_type = type_map.get(expected_type)
+                if py_type and not isinstance(value, py_type):
+                    raise ValueError(f"Argument '{path}' expected {expected_type}, got {type(value).__name__}")
+
+            # String constraints
+            if expected_type == "string":
+                if "minLength" in node_schema and len(value) < node_schema["minLength"]:
+                    raise ValueError(f"Argument '{path}' length < {node_schema['minLength']}")
+                if "maxLength" in node_schema and len(value) > node_schema["maxLength"]:
+                    raise ValueError(f"Argument '{path}' length > {node_schema['maxLength']}")
+
+            # Numeric constraints
+            if expected_type in ["integer", "number"]:
+                if "minimum" in node_schema and value < node_schema["minimum"]:
+                    raise ValueError(f"Argument '{path}' < {node_schema['minimum']}")
+                if "maximum" in node_schema and value > node_schema["maximum"]:
+                    raise ValueError(f"Argument '{path}' > {node_schema['maximum']}")
+
+            # Enum validation
+            if "enum" in node_schema and value not in node_schema["enum"]:
+                raise ValueError(f"Argument '{path}' must be one of {node_schema['enum']}")
+
+            # Object validation (nested)
+            if expected_type == "object":
+                nested_props = node_schema.get("properties", {})
+                for k, v in value.items():
+                    if k in nested_props:
+                        validate_node(nested_props[k], v, f"{path}.{k}")
+
+            # Array validation
+            if expected_type == "array" and "items" in node_schema:
+                for item in value:
+                    validate_node(node_schema["items"], item, f"{path}[]")
+
+        # Basic type checking for root-level
+        for name, value in arguments.items():
+            if name in props:
+                validate_node(props[name], value, name)
+            elif not schema.get("additionalProperties", True):
+                raise ValueError(f"Unknown argument: {name}")
 
     def schema(self) -> Dict[str, Any]:
         return {

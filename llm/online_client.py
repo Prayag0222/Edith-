@@ -6,6 +6,7 @@ import urllib.parse
 import urllib.request
 
 from app.core.config import settings
+from app.tools.contracts import ToolCall, ToolResult
 
 logger = logging.getLogger(__name__)
 
@@ -396,6 +397,16 @@ class OnlineLLMClient:
                                 arguments = {}
                         if not isinstance(arguments, dict):
                             arguments = {}
+
+                        # Create normalized ToolCall
+                        tool_call = ToolCall(
+                            call_id=call.get("id", ""),
+                            tool_name=name,
+                            arguments=arguments,
+                            provider=provider,
+                            metadata={"round": round_number}
+                        )
+
                         key = self._tool_key(name, arguments)
                         if key not in executed_calls:
                             browser_tools = {
@@ -410,15 +421,27 @@ class OnlineLLMClient:
                                     for item in calls
                                 )
                             )
-                            executed_calls[key] = (
+                            # Call executor with ToolCall object, expect ToolResult
+                            result_data = (
                                 '{"ok":true,"result":"Skipped redundant Chrome launch"}'
                                 if redundant_chrome
-                                else tool_executor(name, arguments)
+                                else tool_executor(tool_call)
                             )
+
+                            # Handle ToolResult if returned, or maintain backward compatibility
+                            if isinstance(result_data, ToolResult):
+                                executed_calls[key] = json.dumps({
+                                    "ok": result_data.success,
+                                    "result": result_data.output,
+                                    "error": result_data.error
+                                })
+                            else:
+                                executed_calls[key] = result_data
+
                         response_messages.append({
                             "role": "tool",
-                            "tool_call_id": call.get("id", ""),
-                            "name": name,
+                            "tool_call_id": tool_call.call_id,
+                            "name": tool_call.tool_name,
                             "content": executed_calls[key],
                         })
                     if round_number == 2:
