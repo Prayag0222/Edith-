@@ -104,6 +104,7 @@ def _derive_aliases(display_name: str, executable: str) -> tuple:
 class ApplicationIndex:
     entries: List[DiscoveredApplication] = field(default_factory=list)
     _by_key: Dict[str, DiscoveredApplication] = field(default_factory=dict)
+    source_status: Dict[str, dict] = field(default_factory=dict)
 
     def add(self, entry: DiscoveredApplication) -> bool:
         if not entry.executable or entry.key in self._by_key:
@@ -155,13 +156,15 @@ def _discover_start_menu(index: ApplicationIndex) -> int:
         logger.info("WScript.Shell unavailable; Start Menu discovery skipped")
 
     if shell is None:
-        return 0
+        return None
 
     relative = os.path.join("Microsoft", "Windows", "Start Menu", "Programs")
     roots = [
         os.path.join(_expand("%APPDATA%"), relative),
         os.path.join(_expand("%PROGRAMDATA%"), relative),
     ]
+    if not any(os.path.isdir(root) for root in roots):
+        return None
 
     discovered = 0
     for root in roots:
@@ -310,21 +313,27 @@ def _discover_path(index: ApplicationIndex) -> int:
     return discovered
 
 
-def build_index() -> ApplicationIndex:
+def build_index(collectors=None) -> ApplicationIndex:
     """Collect applications from every supported Windows source."""
     started = time.perf_counter()
     index = ApplicationIndex()
-    for collector in (
-        _discover_start_menu,
-        _discover_app_paths,
-        _discover_uninstall,
-        _discover_path,
-    ):
+    collectors = collectors or {
+        "start_menu": _discover_start_menu,
+        "app_paths": _discover_app_paths,
+        "uninstall": _discover_uninstall,
+        "path": _discover_path,
+    }
+    for source, collector in collectors.items():
         try:
             count = collector(index)
-            logger.info("%s discovered %d entries", collector.__name__, count)
-        except Exception:
-            logger.exception("%s failed", collector.__name__)
+            status = "complete" if count is not None else "unavailable"
+            index.source_status[source] = {"status": status, "entries_added": count or 0}
+            logger.info("Application source %s: %s (%d entries)", source, status, count or 0)
+        except Exception as exc:
+            index.source_status[source] = {
+                "status": "failed", "entries_added": 0, "error_type": type(exc).__name__,
+            }
+            logger.exception("Application source %s failed", source)
     logger.info(
         "Application index built with %d entries in %.2fs",
         len(index), time.perf_counter() - started,
@@ -452,11 +461,43 @@ def resolve(query: str, index: ApplicationIndex) -> Resolution:
 class ApplicationRegistry:
     """Cached, thread-safe application index shared by the tool layer."""
 
-    def __init__(self, ttl_seconds: float = 300.0):
+    def __init__(self, ttl_seconds: float = 300.0, *, index_builder=None):
         self.ttl = max(0.0, float(ttl_seconds))
+        self._index_builder = index_builder or build_index
         self._index: Optional[ApplicationIndex] = None
         self._built_at = 0.0
+        self._last_changes = {"added": [], "removed": [], "source_status": {}}
         self._lock = threading.RLock()
+
+    def _refresh_locked(self) -> ApplicationIndex:
+        previous = self._index
+        current = self._index_builder()
+        if previous is not None:
+            # An unavailable source is not evidence that its last-known apps
+            # were removed. Keep those entries unless another source rediscovered them.
+            for entry in previous.entries:
+                status = current.source_status.get(entry.source, {}).get("status")
+                if status != "complete" and entry.key not in current._by_key:
+                    current.add(entry)
+            added = [item for item in current.entries if item.key not in previous._by_key]
+            removed = []
+            all_sources_complete = bool(current.source_status) and all(
+                item.get("status") == "complete" for item in current.source_status.values()
+            )
+            if all_sources_complete:
+                removed = [item for item in previous.entries if item.key not in current._by_key]
+            self._last_changes = {
+                "added": [item.name for item in added],
+                "removed": [item.name for item in removed],
+                "source_status": dict(current.source_status),
+            }
+        else:
+            self._last_changes = {
+                "added": [], "removed": [], "source_status": dict(current.source_status),
+            }
+        self._index = current
+        self._built_at = time.monotonic()
+        return current
 
     def index(self, refresh: bool = False) -> ApplicationIndex:
         with self._lock:
@@ -465,9 +506,17 @@ class ApplicationRegistry:
                 or (self.ttl > 0 and (time.monotonic() - self._built_at) >= self.ttl)
             )
             if refresh or stale:
-                self._index = build_index()
-                self._built_at = time.monotonic()
+                return self._refresh_locked()
             return self._index
+
+    def refresh(self) -> dict:
+        """Refresh the shared index and return source-aware inventory changes."""
+        with self._lock:
+            self._refresh_locked()
+            return {
+                **self._last_changes,
+                "refreshed_at": self._built_at,
+            }
 
     def resolve(self, query: str, refresh: bool = False) -> Resolution:
         return resolve(query, self.index(refresh=refresh))

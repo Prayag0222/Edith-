@@ -6,7 +6,10 @@ from app.tools import system_tools, media_tools, browser_tools, writing_tools, f
 
 
 def _schema(properties=None, required=None):
-    return {"type": "object", "properties": properties or {}, "required": required or []}
+    return {
+        "type": "object", "properties": properties or {},
+        "required": required or [], "additionalProperties": False,
+    }
 
 
 registry = ToolRegistry()
@@ -20,18 +23,22 @@ def _add(name, description, parameters, handler, domain, risk="normal", keywords
 
 # System
 _add("get_system_status", "Get local date, time, battery, CPU, and RAM status.",
-     _schema(), system_tools.get_system_status, "system", keywords=["status", "battery"])
+     _schema(), system_tools.get_system_status, "system", risk="read_only", keywords=["status", "battery"])
+_add("get_environment_snapshot", "Inspect bounded local system, application, process, or development context.",
+     _schema({"section": {"type": "string", "enum": ["summary", "applications", "processes", "development"]},
+              "refresh": {"type": "boolean", "default": False}}),
+     system_tools.get_environment_snapshot, "system", risk="read_only", keywords=["environment", "installed apps", "processes"])
 _add("open_application", "Open an application by a portable application name.",
      _schema({"app_name": {"type": "string"}}, ["app_name"]),
-     system_tools.open_application, "system", keywords=["open", "app"])
+     system_tools.open_application, "applications", keywords=["open", "app"])
 _add("control_volume", "Raise, lower, mute, or unmute Windows system volume.",
      _schema({"action": {"type": "string", "enum": ["up", "down", "mute", "unmute"]}, "steps": {"type": "integer", "default": 5}},
              ["action"]), system_tools.control_volume, "system")
 _add("get_volume", "Get the exact system volume percentage and mute state.",
-     _schema(), system_tools.get_volume, "system")
+     _schema(), system_tools.get_volume, "system", risk="read_only")
 _add("set_volume", "Set system volume to a percentage.",
      _schema({"percent": {"type": "integer"}}, ["percent"]), system_tools.set_volume, "system")
-_add("get_brightness", "Get laptop display brightness.", _schema(), system_tools.get_brightness, "system")
+_add("get_brightness", "Get laptop display brightness.", _schema(), system_tools.get_brightness, "system", risk="read_only")
 _add("set_brightness", "Set laptop display brightness.",
      _schema({"percent": {"type": "integer"}}, ["percent"]), system_tools.set_brightness, "system")
 _add("lock_system", "Lock the Windows session.", _schema(), system_tools.lock, "system", risk="confirm")
@@ -39,10 +46,10 @@ _add("sleep_system", "Put the computer to sleep.", _schema(), system_tools.sleep
 _add("restart_system", "Restart the computer.", _schema(), system_tools.restart, "system", risk="confirm")
 _add("shutdown_system", "Shut down the computer.", _schema(), system_tools.shutdown, "system", risk="confirm")
 _add("list_processes", "List running processes.",
-     _schema({"limit": {"type": "integer", "default": 25}}), system_tools.list_processes, "system")
+     _schema({"limit": {"type": "integer", "default": 25}}), system_tools.list_processes, "processes", risk="read_only")
 _add("close_process", "Terminate a process by PID or name.",
      _schema({"pid": {"type": "integer"}, "name": {"type": "string"}}),
-     system_tools.close_process, "system", risk="confirm")
+     system_tools.close_process, "processes", risk="confirm")
 
 # Media
 for spec_name, description, handler in [
@@ -90,31 +97,31 @@ _add("type_text", "Type text into the active window.",
 # Files
 _add("search_files", "Search files and folders in safe user directories.",
      _schema({"query": {"type": "string"}, "root": {"type": "string"}, "limit": {"type": "integer"}}),
-     file_tools.search_files, "files")
+     file_tools.search_files, "filesystem", risk="read_only")
 _add("list_folder", "List files and folders in a safe directory.",
      _schema({"path": {"type": "string"}, "limit": {"type": "integer"}}),
-     file_tools.list_folder, "files")
+     file_tools.list_folder, "filesystem", risk="read_only")
 _add("read_file", "Read a bounded text or code file.",
      _schema({"path": {"type": "string"}, "max_chars": {"type": "integer"}}, ["path"]),
-     file_tools.read_file, "files")
+     file_tools.read_file, "filesystem", risk="read_only")
 _add("write_file", "Create or append text to a file.",
      _schema({"path": {"type": "string"}, "text": {"type": "string"},
               "append": {"type": "boolean", "default": False}},
              ["path", "text"]),
      lambda path, text="", append=False, confirmed=False:
      file_tools.write_file(path=path, text=text, append=append, confirmed=confirmed),
-     "files")
+     "filesystem")
 _add("create_file", "Create a text file.",
      _schema({"path": {"type": "string"}, "text": {"type": "string"}},
              ["path"]),
      lambda path, text="", confirmed=False:
      file_tools.create_file(path=path, text=text, confirmed=confirmed),
-     "files")
+     "filesystem")
 _add("inspect_file", "Inspect file metadata or PDF content.",
-     _schema({"path": {"type": "string"}}, ["path"]), file_tools.inspect_file, "files")
+     _schema({"path": {"type": "string"}}, ["path"]), file_tools.inspect_file, "filesystem", risk="read_only")
 _add("extract_pdf_text", "Extract and chunk PDF text for local summarization.",
      _schema({"path": {"type": "string"}, "max_pages": {"type": "integer"}, "chunk_chars": {"type": "integer"}},
-             ["path"]), file_tools.extract_pdf_text, "files")
+             ["path"]), file_tools.extract_pdf_text, "filesystem", risk="read_only")
 _add("play_cached_video", "Play a video already returned by a YouTube search.",
      _schema({"ordinal": {"type": "string", "enum": ["1st", "first", "2nd", "second", "3rd", "third"]}},
              ["ordinal"]), browser_tools.play_cached_video, "browser")
@@ -122,19 +129,19 @@ _add("move_file", "Move or rename a file after confirmation.",
      _schema({"source": {"type": "string"}, "destination": {"type": "string"}},
              ["source", "destination"]),
      lambda source, destination: file_tools.move_file(source, destination, confirmed=True),
-     "files", risk="confirm")
+     "filesystem", risk="confirm")
 _add("capture_screen", "Capture the active screen or a region.",
      _schema({"region": {"type": "object"}, "save_path": {"type": "string"}},
              []),
-     screen_tools.capture_screen, "screen")
+     screen_tools.capture_screen, "desktop")
 _add("read_screen", "Capture the screen and extract visible text when OCR is available.",
      _schema({"region": {"type": "object"}, "language": {"type": "string"},
               "save_path": {"type": "string"}},
              []),
-     screen_tools.read_screen, "screen")
+     screen_tools.read_screen, "desktop")
 _add("open_folder", "Open a safe folder or item in Windows Explorer.",
      _schema({"path": {"type": "string"}}, ["path"]),
-     screen_tools.open_folder, "screen")
+     screen_tools.open_folder, "desktop")
 
 
 orchestrator = ToolOrchestrator(registry)
@@ -157,11 +164,11 @@ registry.register(ToolSpec(
     risk="blocked",
 ))
 
-TOOL_SCHEMAS = registry.schemas("")
+TOOL_SCHEMAS = orchestrator.authorized_schemas("")
 
 
 def get_tool_schemas(query: str = ""):
-    return registry.schemas(query)
+    return orchestrator.authorized_schemas(query)
 
 
 def get_tools(query: str = ""):

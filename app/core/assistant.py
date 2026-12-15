@@ -1,9 +1,14 @@
 from app.core.personality.identity import VESPER_IDENTITY
 from app.core.runtime_state import runtime_state
+from app.core.orchestration_controller import OrchestrationController
+from app.core.lifecycle_models import TaskStatus
 from datetime import datetime, timezone
 import time
 import logging
 import re
+from app.environment import (
+    ContextAssembler, EnvironmentInventory, RequestUnderstandingService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +26,10 @@ class VesperAssistant:
         capability_engine=None,
         memory_service=None,
         runtime_state_manager=None,
+        orchestration_controller=None,
+        request_understanding_service=None,
+        environment_inventory=None,
+        context_assembler=None,
     ):
         self.name = "VESPER"
         self.creator = "Prayag"
@@ -31,6 +40,10 @@ class VesperAssistant:
         # Injected dependencies for testability and explicit integration
         self.memory_service = memory_service
         self.runtime_state = runtime_state_manager or runtime_state
+        self.orchestration_controller = orchestration_controller or OrchestrationController()
+        self.request_understanding_service = request_understanding_service or RequestUnderstandingService()
+        self.environment_inventory = environment_inventory or EnvironmentInventory()
+        self.context_assembler = context_assembler or ContextAssembler()
 
     def get_identity(self):
         return {
@@ -90,6 +103,12 @@ class VesperAssistant:
 
         # Use injected memory service for consistent context retrieval
         memory_context = self.get_memory_context(user_input)
+        understanding = self.request_understanding_service.understand(user_input, llm)
+
+        # Start orchestration task
+        task = self.orchestration_controller.start_task(user_input)
+        self.orchestration_controller.update_task_status(task, TaskStatus.RUNNING)
+        logger.info(f"Orchestration task {task.task_id} initiated.")
 
         source_reference = conversation.add_user_message(user_input)
         messages = conversation.build_messages()
@@ -101,10 +120,28 @@ class VesperAssistant:
         error_type = None
 
         try:
-            for chunk in llm.generate_stream(
-                messages,
-                memory_context=memory_context,
-            ):
+            if understanding.ambiguous and understanding.clarification_question:
+                response = understanding.clarification_question
+                response_status = "generated"
+                response_parts.append(response)
+                yield response
+                return
+            environment_context = ""
+            if understanding.context_kind != "general":
+                snapshot = self.environment_inventory.snapshot()
+                environment_context = self.context_assembler.assemble(understanding, snapshot)
+            try:
+                stream = llm.generate_stream(
+                    messages,
+                    memory_context=memory_context,
+                    environment_context=environment_context,
+                )
+            except TypeError as error:
+                # Existing injected/test clients may implement the legacy interface.
+                if "environment_context" not in str(error):
+                    raise
+                stream = llm.generate_stream(messages, memory_context=memory_context)
+            for chunk in stream:
                 if chunk:
                     response_status = "generated"
                     response_parts.append(chunk)
@@ -117,6 +154,13 @@ class VesperAssistant:
             raise
         finally:
             ended_at = datetime.now(timezone.utc).isoformat()
+
+            # Handle orchestration status completion
+            if response_status == "generated":
+                self.orchestration_controller.update_task_status(task, TaskStatus.COMPLETED)
+            else:
+                self.orchestration_controller.update_task_status(task, TaskStatus.FAILED, error=error_type)
+
             response = "".join(response_parts).strip()
             if response:
                 assistant_reference = conversation.add_assistant_message(response)

@@ -20,10 +20,19 @@ class ExecutionEngine:
     planner can avoid repeating a known-failed approach.
     """
 
-    def __init__(self, *, max_attempts: int = 3):
-        self.planner = Planner()
-        self.executor = ToolOrchestrator(registry)
-        self.verifier = Verifier()
+    def __init__(
+        self,
+        *,
+        max_attempts: int = 3,
+        planner=None,
+        executor=None,
+        verifier=None,
+        trace_repository=None,
+    ):
+        self.planner = planner or Planner()
+        self.executor = executor or ToolOrchestrator(registry)
+        self.verifier = verifier or Verifier()
+        self.trace_repository = trace_repository or learning_repo
         self.max_attempts = max(1, int(max_attempts))
 
     def run(self, objective: str) -> Dict[str, Any]:
@@ -65,7 +74,7 @@ class ExecutionEngine:
             results=[str(r.output) for r in final_results],
             success=success,
         )
-        learning_repo.save_trace(trace)
+        self.trace_repository.save_trace(trace)
 
         # Bounded stop: never loop indefinitely.
         if success:

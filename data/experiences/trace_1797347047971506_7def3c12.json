@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797347047.9715059,
+    "objective": "Tool execution: eval_blocked",
+    "tool_calls": [
+        "eval_blocked"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "aeb46b99-5b59-4c1a-a18a-58fb4c721d7b",
+        "provider": "internal",
+        "status": "denied",
+        "error_code": "blocked",
+        "duration_ms": 0.003
+    }
+}

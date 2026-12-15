@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797347046.9015832,
+    "objective": "Tool execution: raises",
+    "tool_calls": [
+        "raises"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "3c59f541-1a7e-43ac-9479-7380d1c6aa4b",
+        "provider": "confirmation",
+        "status": "denied",
+        "error_code": "handler_error",
+        "duration_ms": 0.129
+    }
+}

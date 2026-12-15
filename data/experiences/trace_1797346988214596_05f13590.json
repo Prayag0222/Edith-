@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346988.2145967,
+    "objective": "Tool execution: set_volume",
+    "tool_calls": [
+        "set_volume"
+    ],
+    "results": [
+        "confirmation_required"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "7dca55bf-3765-4874-8195-131ee1aadfc8",
+        "provider": "internal",
+        "status": "confirmation_required",
+        "error_code": null,
+        "duration_ms": 0.033
+    }
+}

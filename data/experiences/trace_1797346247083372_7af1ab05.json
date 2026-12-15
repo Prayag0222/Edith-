@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346247.0833724,
+    "objective": "Tool execution: raises",
+    "tool_calls": [
+        "raises"
+    ],
+    "results": [
+        "failed"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "2d74746f-f6af-40e6-afc1-e093f6f68a9b",
+        "provider": "confirmation",
+        "status": "failed",
+        "error_code": "handler_error",
+        "duration_ms": 0.138
+    }
+}

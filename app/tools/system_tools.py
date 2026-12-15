@@ -446,6 +446,30 @@ def list_processes(limit: int = 25):
         import psutil
     except Exception:
         return _safe_dict(False, error="Process listing unavailable")
+
+
+def get_environment_snapshot(section: str = "summary", refresh: bool = False):
+    """Return bounded read-only host context through the IA-05 inventory."""
+    from app.environment.discovery import EnvironmentInventory
+    # Share one process-local inventory cache; section names are allowlisted.
+    global _environment_inventory
+    try:
+        inventory = _environment_inventory
+    except NameError:
+        _environment_inventory = EnvironmentInventory()
+        inventory = _environment_inventory
+    snapshot = inventory.snapshot(refresh=bool(refresh)).as_dict()
+    sections = snapshot["sections"]
+    selected = {
+        "summary": {key: sections[key] for key in ("system", "runtimes") if key in sections},
+        "applications": {key: sections[key] for key in ("applications", "windows") if key in sections},
+        "processes": {key: sections[key] for key in ("processes", "system") if key in sections},
+        "development": {key: sections[key] for key in ("workspace", "runtimes", "system") if key in sections},
+    }
+    if section not in selected:
+        return _safe_dict(False, error="Unknown environment section")
+    return _safe_dict(True, collected_at=snapshot["collected_at"],
+                      sections=selected[section], source_status=snapshot["source_status"])
     try:
         processes = []
         for proc in psutil.process_iter(["pid", "name"]):

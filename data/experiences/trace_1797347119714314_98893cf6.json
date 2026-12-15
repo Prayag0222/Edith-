@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797347119.7143145,
+    "objective": "Tool execution: eval_echo",
+    "tool_calls": [
+        "eval_echo"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "retry-1-1",
+        "provider": "evaluation",
+        "status": "denied",
+        "error_code": "handler_error",
+        "duration_ms": 0.169
+    }
+}

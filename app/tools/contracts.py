@@ -17,3 +17,6 @@ class ToolResult:
     output: Any
     error: Optional[str] = None
     execution_duration: float = 0.0
+    status: str = "succeeded"
+    error_code: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)

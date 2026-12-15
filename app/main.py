@@ -28,7 +28,7 @@ from app.extensions.registry.capability_engine import CapabilityDiscoveryEngine
 from app.memory.service import MemoryService
 from app.memory.manager import MemoryManager
 from app.memory.workers.worker_manager import BackgroundMemoryWorker
-from app.tools.registry import registry as tool_registry
+from app.tools.registry import registry as tool_registry, orchestrator as tool_orchestrator
 
 from app.voice.tts import SpeechChunk, TextToSpeech
 from app.voice_v2.engine import VoiceEngine
@@ -523,6 +523,7 @@ def main():
         capability_engine = CapabilityDiscoveryEngine(
             tool_registry,
             extension_manager,
+            permission_manager=tool_orchestrator.permissions,
         )
 
         edith = EdithAssistant(
