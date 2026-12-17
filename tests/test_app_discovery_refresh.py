@@ -1,5 +1,5 @@
 from app.tools.app_discovery import (
-    ApplicationIndex, ApplicationRegistry, DiscoveredApplication, build_index,
+    ApplicationIndex, ApplicationRegistry, DiscoveredApplication, build_index, resolve,
 )
 
 
@@ -38,3 +38,35 @@ def test_build_index_injected_sources_are_deduplicated_and_reported():
     index = build_index({"fixture": collector})
     assert len(index) == 1
     assert index.source_status["fixture"]["status"] == "complete"
+
+
+def test_exact_executable_path_resolves_even_when_display_name_is_ambiguous():
+    index = ApplicationIndex()
+    first = DiscoveredApplication("notepad", "C:/Windows/System32/notepad.exe")
+    second = DiscoveredApplication("notepad", "C:/Windows/notepad.exe")
+    index.add(first)
+    index.add(second)
+    assert resolve("C:/Windows/System32/notepad.exe", index).application == first
+    assert resolve("notepad", index).status == "ambiguous"
+
+
+def test_launch_command_keeps_arguments_and_duplicate_names_remain_distinct():
+    index = ApplicationIndex()
+    first = DiscoveredApplication("Calculator", "C:/Windows/explorer.exe",
+                                  arguments="shell:AppsFolder\\calculator")
+    second = DiscoveredApplication("Calculator", "C:/Apps/calculator.exe")
+    assert index.add(first)
+    assert index.add(second)
+    assert len(index) == 2
+    assert resolve("C:/Windows/explorer.exe", index).status == "resolved"
+
+
+def test_duplicate_inventory_records_for_one_executable_resolve_as_one_path():
+    index = ApplicationIndex()
+    first = DiscoveredApplication("chrome", "C:/Program Files/Chrome/chrome.exe", source="app_paths")
+    second = DiscoveredApplication("Google Chrome", "C:/Program Files/Chrome/chrome.exe", source="start_menu")
+    index.add(first)
+    index.add(second)
+    # The same launch executable may appear in multiple discovery sources.
+    assert len(index) == 1
+    assert resolve("C:/Program Files/Chrome/chrome.exe", index).status == "resolved"

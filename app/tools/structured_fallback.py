@@ -57,4 +57,4 @@ def dispatch_structured_fallback(response, authorized_tools, orchestrator, *, pr
         arguments=payload["arguments"], provider=provider,
         metadata={"mode": "structured_fallback"},
     )
-    return orchestrator.dispatch(call)
+    return orchestrator.dispatch(call, origin="local_interactive")

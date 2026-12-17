@@ -1,0 +1,23 @@
+# Authorization Policy
+
+## Purpose and enforcement
+
+`PermissionManager` evaluates authorization after `ToolOrchestrator` resolves the registered tool and validates its arguments. Provider calls, structured fallback, fast routes, planned actions, background work and future remote calls use this same boundary. Caller origin is supplied by host code; it is not accepted from model arguments. Policy errors, unknown origins, missing scopes, blocked risks and unclassified risks fail closed.
+
+## Local interactive defaults
+
+The application registry constructs a `PermissionManager.local_interactive()` for the foreground user's local assistant. It grants only the desktop observation and interaction scopes by default, with approved filesystem roots defaulting to the application working directory and the user's Desktop, Documents and Downloads. Hosts can replace roots with `approved_roots` or `VESPER_AUTHORIZED_WORKSPACES` wiring in a future configuration stage; the current implementation accepts host-provided roots directly.
+
+Local operations with bounded everyday semantics run without confirmation: installed-application launch; public HTTP/HTTPS navigation and web search; screen/window observation; focus, ordinary text entry, scrolling and non-committing control changes; common volume/media/brightness controls; and file creation/appending inside approved roots. Navigation to literal private/special-use IPs, localhost or `.local` hosts and URLs containing credentials requires confirmation. Existing non-empty file overwrite, paths outside the approved roots, UI control activation, generic pointer click/drag, closing windows, keyboard shortcuts, browser click/download, sensitive browser fields and all operations without an explicit low-friction rule require confirmation or deny. File handlers retain their own sensitive/system-path checks.
+
+All other `normal` operations still request one-shot confirmation. `confirm` always requires confirmation, and `blocked` never executes. A host permission scope is necessary but does not itself make an operation low risk. Tool-name rules are deliberately allowlisted in host policy, and argument-specific checks refine the decision; providers and extensions cannot set risk or grant scopes.
+
+## Origin isolation
+
+Origins are `local_interactive`, `background`, `remote`, and `evaluation`. Local default scopes and operation rules apply only to `local_interactive`. Background and remote origins require a dedicated `background.<tool_name>` or `remote.<tool_name>` host grant for every tool, in addition to any declared tool scopes; normal-risk actions do not inherit local automatic rules. These origins are confirmation-gated for normal operations. The application reads their distinct grants from `VESPER_GRANTED_BACKGROUND_TOOL_PERMISSIONS` and `VESPER_GRANTED_REMOTE_TOOL_PERMISSIONS`; local grants use `VESPER_GRANTED_TOOL_PERMISSIONS`. Confirmation records bind to their origin and exact validated arguments, tool version and expiry. A confirmation presented from another origin is rejected. The proactive service and evaluation harness mark their calls explicitly. Remote service startup remains unwired and disabled by default.
+
+Generic `PermissionManager()` instances remain strict and do not receive local defaults. This keeps isolated test executors and future service-specific executors from silently inheriting interactive-user authority. The host must explicitly select a policy profile for each runtime. Shared `TOOL_EXECUTION` events include bounded origin, registered risk, policy version and authorization outcome; arguments and tool outputs are omitted.
+
+## Limits
+
+Desktop controls can carry consequences not inferable from accessibility labels or OCR. Ambiguous committing actions therefore retain confirmation. Restart and shutdown are classified as critical and require the distinct `confirm critical <token>` phrase; a generic `confirm <token>` does not consume or execute the pending action. Other future critical operations must be added to the host approval classifier before registration. Approved roots are resolved before comparison to reduce traversal/symlink escapes, but the current filesystem tools also have their own path checks. Navigation checks literal private addresses and local hostnames; DNS resolution, redirects and browser subresource requests are not constrained by this policy. It does not create an OS sandbox, privileged elevation boundary, credential store or remote-session authentication. The approved-root default is derived from process working directory and common user folders, so production startup must set a deliberate working directory or pass explicit host roots.

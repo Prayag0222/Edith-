@@ -17,12 +17,14 @@ through `ConversationService.record_experience()`. The existing
 `BackgroundMemoryWorker` owns an `ExperienceWorker`, which persists it with
 `ExperienceStore`. This write is independent of the foreground LLM stream.
 
-The trace stores session and message references, UTC timestamps, elapsed time,
-response status, task outcome, exception class, and a JSON list of tool names. The response pipeline
-does not yet expose per-turn tool execution events, so tool names are empty.
-No task or result text is captured by default. The store API permits explicit
-summaries and feedback for later authorized integrations, but callers must
-avoid placing sensitive text there without a clear need.
+The trace stores session/message/task references, UTC timestamps, elapsed time,
+response status, task outcome, exception class, model/provider and
+agent/strategy labels, ordered tool names, bounded step metadata, recovery
+count, and best-effort process/system memory deltas. Step records include
+status, latency, permission decision and verification source, but omit raw
+arguments and outputs. Categorized feedback requires a persisted user-message
+reference. No prompt, response, screenshot, or tool-result text is copied by
+default.
 
 ## Response status and task outcome
 
@@ -40,7 +42,10 @@ a tool/system result whose contract verifies the requested postcondition.
 `failed` and `partially_succeeded` likewise require explicit verified evidence
 of that outcome. The evidence metadata stores only its `source` and
 `verified=true` marker; the store rejects non-unknown outcomes without both.
-VESPER's assistant integration currently supplies no such evidence.
+IA-09 maps IA-08 outcomes into this contract. Completed tasks receive a
+verified label only when step verification evidence exists. Pending,
+unverified, conversational and failed-planning turns remain `unknown`.
+Outcome evidence persists only its source label and `verified=true` marker.
 
 Unknown is a valid and expected outcome: many conversational turns do not
 request a verifiable task, and a generated answer is not proof that the user
@@ -60,9 +65,10 @@ schema version 7 distinguishes supporting from contradictory inference evidence.
 Legacy `status` values and rows remain intact. Existing `success` and `error`
 statuses backfill the observable response state; legacy `empty` rows retain a
 NULL response status because that value cannot be safely mapped. All migrated
-task outcomes default to `unknown`. No existing memory or conversation row is
-changed by this feature. Schema version 8 adds `learning_candidates` and
-`learning_candidate_evidence`; prior traces are not rewritten.
+task outcomes default to `unknown`. Schema version 8 adds `learning_candidates`
+and `learning_candidate_evidence`; schema version 15 adds trace correlation,
+bounded evidence, proactive policy and capability proposal records. Existing
+trace labels and conversation/memory rows are preserved.
 
 ## Interfaces
 
@@ -75,8 +81,8 @@ changed by this feature. Schema version 8 adds `learning_candidates` and
 - `BackgroundMemoryWorker` starts, reports, drains, and closes this worker with
   the other background workers.
 - `LearningEngine.analyze()` groups only verified `succeeded` and `failed`
-  traces that share a non-empty tool-name set. It creates a reviewable
-  candidate after at least two successes and confidence of at least 0.67.
+  traces. Successful patterns require at least two successes and confidence
+  of 0.67; repeated failure patterns require at least two verified failures.
   Successful traces are supporting references and failed traces are
   contradictory references. Unknown outcomes, response status, task text and
   result text do not contribute.

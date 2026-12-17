@@ -7,6 +7,10 @@ import uuid
 class TaskStatus(Enum):
     RECEIVED = "RECEIVED"
     RUNNING = "RUNNING"
+    AWAITING_CLARIFICATION = "AWAITING_CLARIFICATION"
+    AWAITING_AUTHORIZATION = "AWAITING_AUTHORIZATION"
+    PAUSED = "PAUSED"
+    PARTIALLY_COMPLETED = "PARTIALLY_COMPLETED"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
     CANCELLED = "CANCELLED"
@@ -22,3 +26,4 @@ class Task:
     progress: float = 0.0
     error: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    current_step: Optional[str] = None

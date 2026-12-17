@@ -246,6 +246,7 @@ SELF-DESCRIPTION
         *,
         task: str = "response",
         environment_context: str = "",
+        response_format: dict | str | None = None,
     ):
         previous_task = getattr(self._request_local, "task", "response")
         previous_state = getattr(self._request_local, "state", None)
@@ -269,6 +270,7 @@ SELF-DESCRIPTION
                     messages,
                     memory_context,
                     environment_context,
+                    response_format=response_format,
                 ):
                     if chunk and first_token_ms is None:
                         first_token_ms = request_state.get("first_token_ms")
@@ -302,6 +304,7 @@ SELF-DESCRIPTION
         messages: list[dict],
         memory_context: str = "",
         environment_context: str = "",
+        response_format: dict | str | None = None,
     ):
         """
         Generate an AI response incrementally.
@@ -329,7 +332,8 @@ SELF-DESCRIPTION
         is_memory_extraction = task == "memory_extraction"
         is_request_understanding = task == "request_understanding"
         is_tool_fallback = task == "tool_call_fallback"
-        is_controlled_generation = is_request_understanding or is_tool_fallback
+        is_agent_planning = task == "agent_planning"
+        is_controlled_generation = is_request_understanding or is_tool_fallback or is_agent_planning
         fast_result = (
             None
             if is_memory_extraction or is_controlled_generation
@@ -343,9 +347,13 @@ SELF-DESCRIPTION
         if fast_result is not None:
             if fast_result.get("status") == "confirmation_required":
                 confirmation_id = fast_result.get("confirmation_id", "")
-                yield f"Approval required. Reply `confirm {confirmation_id}` to run it, or `reject {confirmation_id}`."
+                command = fast_result.get("confirmation_command", f"confirm {confirmation_id}")
+                yield f"Approval required. Reply `{command}` to run it, or `reject {confirmation_id}`."
                 return
-            if re.fullmatch(r"(?:confirm|approve|reject|cancel)\s+[A-Za-z0-9_-]+", latest_user_query, re.I):
+            if fast_result.get("status") == "strong_confirmation_required":
+                yield f"This action needs stronger approval. Reply `{fast_result.get('confirmation_command')}`."
+                return
+            if re.fullmatch(r"(?:confirm\s+critical|confirm|approve|reject|cancel)\s+[A-Za-z0-9_-]+", latest_user_query, re.I):
                 if fast_result.get("ok"):
                     yield "The requested action was confirmed." if latest_user_query.lower().startswith(("confirm", "approve")) else "The action was rejected."
                 else:
@@ -498,6 +506,8 @@ SELF-DESCRIPTION
             },
             "tools": tool_schemas,
         }
+        if response_format is not None:
+            data["format"] = response_format
 
         received_content = False
         try:
@@ -612,7 +622,7 @@ SELF-DESCRIPTION
                         ) or browser_action_executed:
                             continue
 
-                    tool_result = orchestrator.dispatch(tool_call)
+                    tool_result = orchestrator.dispatch(tool_call, origin="local_interactive")
                     if name in {
                         "google_search", "play_youtube", "search_youtube",
                         "open_url", "open_website",

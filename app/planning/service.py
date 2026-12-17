@@ -1,6 +1,7 @@
 """User-directed planning with evidence links and historical decisions."""
 
 import json
+import hashlib
 import math
 from datetime import date
 
@@ -35,6 +36,168 @@ class PlanningService:
 
     def __init__(self, decomposer=None):
         self.decomposer = decomposer
+
+    def create_execution_checkpoint(self, task_id, goal_text, plan):
+        """Persist plan structure and fingerprints, never tool arguments or outputs."""
+        task_id = _text(str(task_id), "task_id")
+        goal_text = _text(goal_text, "goal_text")
+        with get_connection() as connection:
+            row = connection.execute(
+                "SELECT id FROM plans WHERE orchestration_task_id = ?", (task_id,)
+            ).fetchone()
+            if row is None:
+                cursor = connection.execute("""
+                    INSERT INTO plans (title, goal_text, description, status, orchestration_task_id,
+                        execution_status, execution_progress)
+                    VALUES (?, ?, 'Agent execution checkpoint', 'active', ?, 'running', 0)
+                """, (goal_text[:240], goal_text[:2000], task_id))
+                plan_id = cursor.lastrowid
+            else:
+                plan_id = row["id"]
+                connection.execute(
+                    "UPDATE plans SET goal_text = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (goal_text[:2000], plan_id),
+                )
+            step_ids = {}
+            for step in plan.steps:
+                fingerprint_data = {
+                    "tool": step.tool_name, "arguments": step.arguments,
+                    "dependencies": list(step.depends_on), "condition": step.condition,
+                    "verification": (None if step.verification is None else {
+                        "tool": step.verification.tool_name,
+                        "arguments": step.verification.arguments,
+                        "assertions": list(step.verification.assertions),
+                    }),
+                }
+                fingerprint = hashlib.sha256(json.dumps(
+                    fingerprint_data, sort_keys=True, ensure_ascii=False,
+                    separators=(",", ":"), allow_nan=False,
+                ).encode("utf-8")).hexdigest()
+                existing = connection.execute("""
+                    SELECT id, execution_fingerprint FROM plan_tasks
+                    WHERE plan_id = ? AND execution_step_key = ?
+                """, (plan_id, step.step_id)).fetchone()
+                if existing is None:
+                    cursor = connection.execute("""
+                        INSERT INTO plan_tasks (plan_id, title, description, execution_step_key,
+                            execution_state, execution_fingerprint, execution_tool_name)
+                        VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                    """, (plan_id, step.description[:300], step.description[:1000],
+                          step.step_id, fingerprint, step.tool_name))
+                    task_step_id = cursor.lastrowid
+                    connection.execute("""
+                        INSERT INTO plan_task_events (task_id, new_status, reason)
+                        VALUES (?, 'todo', 'Agent step checkpoint created')
+                    """, (task_step_id,))
+                else:
+                    task_step_id = existing["id"]
+                    if existing["execution_fingerprint"] != fingerprint:
+                        state = connection.execute(
+                            "SELECT execution_state FROM plan_tasks WHERE id = ?", (task_step_id,)
+                        ).fetchone()["execution_state"]
+                        if state in {"succeeded", "running", "awaiting_authorization"}:
+                            raise ValueError("Replanned step conflicts with persisted execution state")
+                        connection.execute("""
+                            UPDATE plan_tasks SET execution_fingerprint = ?, execution_tool_name = ?,
+                                title = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+                        """, (fingerprint, step.tool_name, step.description[:300],
+                              step.description[:1000], task_step_id))
+                step_ids[step.step_id] = task_step_id
+            for step in plan.steps:
+                task_step_id = step_ids[step.step_id]
+                connection.execute(
+                    "DELETE FROM plan_task_dependencies WHERE task_id = ?", (task_step_id,)
+                )
+                for dependency in step.depends_on:
+                    dependency_id = step_ids[dependency]
+                    connection.execute("""
+                        INSERT OR IGNORE INTO plan_task_dependencies (task_id, depends_on_task_id)
+                        VALUES (?, ?)
+                    """, (task_step_id, dependency_id))
+            connection.execute("""
+                UPDATE plans SET execution_status = 'running', execution_error = NULL,
+                    updated_at = CURRENT_TIMESTAMP WHERE id = ?
+            """, (plan_id,))
+        return self.get_execution_checkpoint(task_id)
+
+    def update_execution_checkpoint(self, task_id, status, progress, *, current_step=None, error=None):
+        allowed = {"planned", "running", "awaiting_authorization", "awaiting_clarification",
+                   "paused", "partially_completed", "completed", "failed", "cancelled"}
+        if status not in allowed or not isinstance(progress, (int, float)) or not 0 <= progress <= 1:
+            raise ValueError("Invalid execution checkpoint status or progress")
+        with get_connection() as connection:
+            cursor = connection.execute("""
+                UPDATE plans SET execution_status = ?, execution_progress = ?, current_step_key = ?,
+                    execution_error = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE orchestration_task_id = ?
+            """, (status, float(progress), current_step, str(error)[:500] if error else None, str(task_id)))
+            if cursor.rowcount != 1:
+                raise ValueError("Unknown execution checkpoint")
+        return self.get_execution_checkpoint(task_id)
+
+    def update_execution_step(self, task_id, step_key, status, *, attempt_count=0,
+                              call_id=None, tool_name="", evidence_summary=None):
+        states = {"pending", "running", "awaiting_authorization", "awaiting_clarification",
+                  "paused", "succeeded", "failed", "skipped", "cancelled", "unverified"}
+        if status not in states:
+            raise ValueError("Unsupported execution step state")
+        database_status = {
+            "pending": "todo", "running": "doing", "awaiting_authorization": "blocked",
+            "awaiting_clarification": "blocked", "paused": "blocked", "succeeded": "done",
+            "failed": "blocked", "skipped": "todo", "cancelled": "cancelled", "unverified": "blocked",
+        }[status]
+        with get_connection() as connection:
+            row = connection.execute("""
+                SELECT task.id, task.status FROM plan_tasks AS task
+                JOIN plans AS plan ON plan.id = task.plan_id
+                WHERE plan.orchestration_task_id = ? AND task.execution_step_key = ?
+            """, (str(task_id), str(step_key))).fetchone()
+            if row is None:
+                raise ValueError("Unknown execution step checkpoint")
+            evidence_id = None
+            if status == "succeeded":
+                if not isinstance(evidence_summary, str) or not evidence_summary.strip():
+                    raise ValueError("Verified step completion requires an evidence summary")
+                cursor = connection.execute("""
+                    INSERT INTO execution_evidence (plan_task_id, tool_name, summary)
+                    VALUES (?, ?, ?)
+                """, (row["id"], str(tool_name)[:128], evidence_summary[:500]))
+                evidence_id = cursor.lastrowid
+            connection.execute("""
+                UPDATE plan_tasks SET status = ?, execution_state = ?, execution_attempts = ?,
+                    last_tool_call_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+            """, (database_status, status, max(0, int(attempt_count)),
+                  str(call_id)[:128] if call_id else None, row["id"]))
+            connection.execute("""
+                INSERT INTO plan_task_events (task_id, previous_status, new_status, reason,
+                    execution_evidence_id)
+                VALUES (?, ?, ?, ?, ?)
+            """, (row["id"], row["status"], database_status,
+                  f"Agent execution: {status}", evidence_id))
+        return evidence_id
+
+    def get_execution_checkpoint(self, task_id):
+        with get_connection() as connection:
+            plan = connection.execute(
+                "SELECT * FROM plans WHERE orchestration_task_id = ?", (str(task_id),)
+            ).fetchone()
+            if plan is None:
+                return None
+            result = dict(plan)
+            result["steps"] = []
+            for row in connection.execute(
+                "SELECT * FROM plan_tasks WHERE plan_id = ? ORDER BY id", (plan["id"],)
+            ).fetchall():
+                item = dict(row)
+                item["dependencies"] = [edge["depends_on_task_id"] for edge in connection.execute(
+                    "SELECT depends_on_task_id FROM plan_task_dependencies WHERE task_id = ?", (row["id"],)
+                ).fetchall()]
+                item["evidence"] = [dict(evidence) for evidence in connection.execute(
+                    "SELECT tool_name, summary, created_at FROM execution_evidence WHERE plan_task_id = ? ORDER BY id",
+                    (row["id"],),
+                ).fetchall()]
+                result["steps"].append(item)
+            return result
 
     def propose_from_goal(self, goal_text, **metadata):
         """Ask an injected LLM adapter for suggestions, stored only as a draft."""

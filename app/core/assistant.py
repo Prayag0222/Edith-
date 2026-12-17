@@ -6,11 +6,23 @@ from datetime import datetime, timezone
 import time
 import logging
 import re
+from app.agents.execution_engine import ExecutionEngine
 from app.environment import (
     ContextAssembler, EnvironmentInventory, RequestUnderstandingService,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _sample_resource_metrics():
+    try:
+        import psutil
+        return {
+            "vesper_process_rss_bytes": psutil.Process().memory_info().rss,
+            "system_available_memory_bytes": psutil.virtual_memory().available,
+        }
+    except (ImportError, OSError):
+        return None
 
 
 class VesperAssistant:
@@ -30,6 +42,7 @@ class VesperAssistant:
         request_understanding_service=None,
         environment_inventory=None,
         context_assembler=None,
+        execution_engine=None,
     ):
         self.name = "VESPER"
         self.creator = "Prayag"
@@ -44,6 +57,9 @@ class VesperAssistant:
         self.request_understanding_service = request_understanding_service or RequestUnderstandingService()
         self.environment_inventory = environment_inventory or EnvironmentInventory()
         self.context_assembler = context_assembler or ContextAssembler()
+        self.execution_engine = execution_engine or ExecutionEngine(
+            orchestration_controller=self.orchestration_controller
+        )
 
     def get_identity(self):
         return {
@@ -99,7 +115,24 @@ class VesperAssistant:
     ):
         started_monotonic = time.perf_counter()
         started_at = datetime.now(timezone.utc).isoformat()
+        resource_before = _sample_resource_metrics()
         conversation.wait_for_persistence()
+
+        pending_result = self.execution_engine.handle_confirmation(user_input)
+        if pending_result is not None:
+            response = pending_result.get("message") or pending_result.get("detail") or pending_result.get("status", "Request processed")
+            yield str(response)
+            return
+        resume_match = re.fullmatch(r"\s*resume\s+task\s+([A-Za-z0-9-]{1,64})\s*", str(user_input), re.I)
+        if resume_match:
+            result = self.execution_engine.resume(resume_match.group(1), llm=llm)
+            if result.get("status") == "awaiting_authorization":
+                command = result.get("confirmation_command", f"confirm {result.get('confirmation_id')}")
+                response = f"Approval required. Reply `{command}` to continue, or `reject {result.get('confirmation_id')}`."
+            else:
+                response = result.get("detail", "Task resume attempt finished.")
+            yield str(response)
+            return
 
         # Use injected memory service for consistent context retrieval
         memory_context = self.get_memory_context(user_input)
@@ -118,29 +151,61 @@ class VesperAssistant:
         response_status = "failed"
         task_outcome = "unknown"
         error_type = None
+        managed_execution = False
 
         try:
             if understanding.ambiguous and understanding.clarification_question:
                 response = understanding.clarification_question
                 response_status = "generated"
+                task_outcome = "awaiting_clarification"
                 response_parts.append(response)
+                self.orchestration_controller.update_task_status(task, TaskStatus.AWAITING_CLARIFICATION)
                 yield response
                 return
             environment_context = ""
             if understanding.context_kind != "general":
                 snapshot = self.environment_inventory.snapshot()
                 environment_context = self.context_assembler.assemble(understanding, snapshot)
+            action_request = bool(understanding.steps) or bool(re.search(
+                r"\b(open|launch|close|start|stop|create|write|save|delete|remove|move|copy|search|browse|install|run|execute|change|set|turn|mute|play|pause|type|click|press|send|organize|update|fix|debug|build|test)\b",
+                understanding.goal, re.I,
+            ))
+            if action_request:
+                managed_execution = True
+                result = self.execution_engine.run(
+                    understanding.goal, llm=llm, context=environment_context,
+                    task=task,
+                )
+                task_outcome = result.get("task_outcome", "unknown")
+                task.metadata["experience"] = result
+                response = result.get("detail", "")
+                if result.get("status") == "awaiting_authorization":
+                    token = result.get("confirmation_id")
+                    command = result.get("confirmation_command", f"confirm {token}")
+                    response = f"Approval required. Reply `{command}` to continue, or `reject {token}`."
+                response = response or "Task finished."
+                response_status = "generated"
+                response_parts.append(response)
+                yield response
+                return
             try:
                 stream = llm.generate_stream(
                     messages,
                     memory_context=memory_context,
                     environment_context=environment_context,
+                    task="response",
                 )
             except TypeError as error:
                 # Existing injected/test clients may implement the legacy interface.
-                if "environment_context" not in str(error):
+                if not any(name in str(error) for name in ("environment_context", "task")):
                     raise
-                stream = llm.generate_stream(messages, memory_context=memory_context)
+                try:
+                    stream = llm.generate_stream(messages, memory_context=memory_context,
+                                                 environment_context=environment_context)
+                except TypeError as legacy_error:
+                    if "environment_context" not in str(legacy_error):
+                        raise
+                    stream = llm.generate_stream(messages, memory_context=memory_context)
             for chunk in stream:
                 if chunk:
                     response_status = "generated"
@@ -154,9 +219,22 @@ class VesperAssistant:
             raise
         finally:
             ended_at = datetime.now(timezone.utc).isoformat()
+            resource_after = _sample_resource_metrics()
+            resource_metrics = None
+            if resource_before is not None and resource_after is not None:
+                resource_metrics = {
+                    "vesper_process_rss_delta_bytes": resource_after["vesper_process_rss_bytes"] - resource_before["vesper_process_rss_bytes"],
+                    "system_available_memory_delta_bytes": resource_after["system_available_memory_bytes"] - resource_before["system_available_memory_bytes"],
+                }
 
             # Handle orchestration status completion
-            if response_status == "generated":
+            if managed_execution:
+                pass
+            elif task.status in {TaskStatus.AWAITING_CLARIFICATION, TaskStatus.AWAITING_AUTHORIZATION,
+                                 TaskStatus.PAUSED, TaskStatus.PARTIALLY_COMPLETED,
+                                 TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED}:
+                pass
+            elif response_status == "generated":
                 self.orchestration_controller.update_task_status(task, TaskStatus.COMPLETED)
             else:
                 self.orchestration_controller.update_task_status(task, TaskStatus.FAILED, error=error_type)
@@ -172,6 +250,14 @@ class VesperAssistant:
             record = getattr(conversation, "record_experience", None)
             if callable(record):
                 try:
+                    try:
+                        model_provider = self.runtime_state.active_provider()
+                        model_name = self.runtime_state.active_model()
+                    except Exception:
+                        model_provider = model_name = None
+                    outcome_evidence = None
+                    if task_outcome in {"succeeded", "failed", "partially_succeeded"}:
+                        outcome_evidence = getattr(task, "metadata", {}).get("experience", {}).get("outcome_evidence")
                     record({
                         "session_id": conversation.session_id,
                         "user_message_id": source_reference,
@@ -182,6 +268,16 @@ class VesperAssistant:
                         "response_status": response_status,
                         "task_outcome": task_outcome,
                         "error_type": error_type,
+                        "task_id": task.task_id,
+                        "model_provider": model_provider,
+                        "model_name": model_name,
+                        "agent_name": "execution_engine" if managed_execution else None,
+                        "strategy_name": "sequential_plan" if managed_execution else None,
+                        "tool_names": getattr(task, "metadata", {}).get("experience", {}).get("tool_names", []),
+                        "execution_evidence": getattr(task, "metadata", {}).get("experience", {}).get("execution_evidence"),
+                        "recovery_attempts": getattr(task, "metadata", {}).get("experience", {}).get("recovery_attempts", 0),
+                        "outcome_evidence": outcome_evidence,
+                        "resource_metrics": resource_metrics,
                     })
                 except Exception:
                     pass

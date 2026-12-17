@@ -51,7 +51,7 @@ class ToolEvaluationHarness:
                 if spec is None:
                     result = {"ok": False, "status": "unknown_tool"}
                 elif case.permission_expectation:
-                    result = orchestrator.execute(case.tool_name, dict(case.arguments))
+                    result = orchestrator.execute(case.tool_name, dict(case.arguments), origin="evaluation")
                 elif spec.risk not in {"normal", "read_only"} or case.tool_name not in self.safe_tool_names:
                     result = {"ok": False, "status": "unsafe_not_allowlisted"}
                 else:
@@ -59,7 +59,7 @@ class ToolEvaluationHarness:
                         attempts += 1
                         tool_result = orchestrator.execute_plan([
                             ToolCall(f"{case.case_id}-{trial}-{attempts}", case.tool_name, dict(case.arguments), "evaluation")
-                        ])[0]
+                        ], origin="evaluation")[0]
                         result = {
                             "ok": tool_result.success,
                             "status": "succeeded" if tool_result.success else "failed",

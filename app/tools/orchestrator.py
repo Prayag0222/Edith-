@@ -39,14 +39,17 @@ class ToolOrchestrator:
         self._active_calls = {}
         self._active_lock = threading.RLock()
 
-    def authorized_schemas(self, query: str = "") -> list[dict]:
+    def authorized_schemas(self, query: str = "", *, limit: Optional[int] = None,
+                           origin: str = PermissionManager.LOCAL_INTERACTIVE) -> list[dict]:
         discovered = self.registry.schemas(query, limit=None)
         result = []
         for schema in discovered:
             name = schema.get("function", {}).get("name")
             spec = self.registry.get(name)
-            if spec and spec.available and spec.risk != "blocked" and self.permissions.is_authorized(spec):
+            if spec and spec.available and spec.risk != "blocked" and self.permissions.is_authorized(spec, origin=origin):
                 result.append(schema)
+        if limit is not None:
+            return result[:max(0, int(limit))]
         return result if not query else result[:5]
 
     def execute(
@@ -56,21 +59,22 @@ class ToolOrchestrator:
         *,
         call_id: str = "",
         provider: str = "internal",
+        origin: str = PermissionManager.LOCAL_INTERACTIVE,
     ) -> Dict[str, Any]:
         call_id = call_id or str(uuid.uuid4())
         started = time.perf_counter()
         try:
-            result = self._execute(name, arguments, call_id=call_id)
+            result = self._execute(name, arguments, call_id=call_id, origin=origin)
         except Exception as exc:
             logger.warning("Tool dispatch failed (%s)", type(exc).__name__)
             result = self._failure("denied", "dispatch_error", "Tool dispatch failed")
         duration = time.perf_counter() - started
         result.setdefault("status", "succeeded" if result.get("ok") else "failed")
         result["execution_duration"] = duration
-        self._publish(call_id, name, provider, result, duration)
+        self._publish(call_id, name, provider, result, duration, origin=origin)
         return result
 
-    def dispatch(self, call: ToolCall) -> ToolResult:
+    def dispatch(self, call: ToolCall, *, origin: str = PermissionManager.LOCAL_INTERACTIVE) -> ToolResult:
         if not isinstance(call, ToolCall):
             return ToolResult("", "", False, None, "Invalid tool call contract",
                               status="denied", error_code="invalid_call")
@@ -79,10 +83,11 @@ class ToolOrchestrator:
                 "ok": False, "status": "denied", "error_code": "invalid_tool_call",
                 "error": "Provider returned a malformed tool call",
             }
-            self._publish(call.call_id, call.tool_name, call.provider, result, 0.0)
+            self._publish(call.call_id, call.tool_name, call.provider, result, 0.0, origin=origin)
         else:
             result = self.execute(
-                call.tool_name, call.arguments, call_id=call.call_id, provider=call.provider
+                call.tool_name, call.arguments, call_id=call.call_id, provider=call.provider,
+                origin=origin,
             )
         return ToolResult(
             call_id=call.call_id,
@@ -102,7 +107,8 @@ class ToolOrchestrator:
             metadata={"provider": call.provider},
         )
 
-    def execute_plan(self, tool_calls: List[ToolCall]) -> List[ToolResult]:
+    def execute_plan(self, tool_calls: List[ToolCall], *,
+                     origin: str = PermissionManager.LOCAL_INTERACTIVE) -> List[ToolResult]:
         results = []
         halted = False
         for call in tool_calls:
@@ -113,18 +119,21 @@ class ToolOrchestrator:
                     status="not_executed", error_code="plan_authorization_required",
                 ))
                 continue
-            result = self.dispatch(call)
+            result = self.dispatch(call, origin=origin)
             results.append(result)
             if not result.success:
                 halted = True
         return results
 
-    def _execute(self, name, arguments=None, *, call_id=""):
+    def _execute(self, name, arguments=None, *, call_id="",
+                 origin=PermissionManager.LOCAL_INTERACTIVE):
         if not isinstance(name, str) or not name or len(name) > 128:
             return self._failure("denied", "invalid_tool_name", "Tool name is invalid")
         if arguments is not None and not isinstance(arguments, dict):
             return self._failure("denied", "invalid_arguments", "Tool arguments must be an object")
         args = dict(arguments or {})
+        # `confirmed` is a host-injected marker, never caller-supplied authorization.
+        args.pop("confirmed", None)
         try:
             spec = self.registry.get(name)
         except Exception:
@@ -147,14 +156,18 @@ class ToolOrchestrator:
             spec.validate_arguments(args)
         except (TypeError, ValueError, KeyError) as exc:
             return self._failure("denied", "invalid_arguments", str(exc))
-        if not self.permissions.is_authorized(spec):
-            return self._failure("denied", "permission_missing", "Required host permission is not granted")
-        # All routes use this risk decision. Only host-classified read-only
-        # tools execute directly; mutations need one-shot confirmation.
-        if spec.risk in {"normal", "confirm"}:
+        try:
+            decision, reason = self.permissions.decision(spec, args, origin=origin)
+        except Exception:
+            return self._failure("denied", "authorization_policy_error", "Authorization policy evaluation failed")
+        if decision == "deny":
+            return self._failure("denied", "permission_missing", reason)
+        if decision == "confirm":
             try:
                 return self.permissions.queue(
-                    name, args, risk=spec.risk, version=spec.version, call_id=call_id
+                    name, args, risk=spec.risk, version=spec.version, call_id=call_id,
+                    origin=origin,
+                    approval_level=self.permissions.approval_level(spec, args),
                 )
             except Exception:
                 return self._failure("denied", "authorization_queue_failed", "Authorization request could not be created")
@@ -233,14 +246,27 @@ class ToolOrchestrator:
             event.set()
             return True
 
-    def _publish(self, call_id, name, provider, result, duration):
+    def _publish(self, call_id, name, provider, result, duration, *, origin="unspecified"):
         try:
+            try:
+                spec = self.registry.get(name)
+                risk = spec.risk if spec else "unavailable"
+            except Exception:
+                risk = "unavailable"
+            status = str(result.get("status", "succeeded"))
+            decision = (
+                "confirmation_required" if status == "confirmation_required" else
+                "denied" if status in {"denied", "blocked", "confirmation_origin_mismatch"} else
+                "authorized" if result.get("ok") else "execution_failed"
+            )
             self.event_bus.publish(Event(
                 type=EventType.TOOL_EXECUTION,
                 data={
                     "call_id": str(call_id)[:128], "tool_name": str(name)[:128],
                     "provider": str(provider)[:64], "success": bool(result.get("ok")),
-                    "status": str(result.get("status", "succeeded")),
+                    "status": status, "authorization_decision": decision,
+                    "execution_origin": str(origin)[:32], "risk": risk,
+                    "policy_version": "local-risk-v1",
                     "error_code": result.get("error_code"),
                     "duration_ms": round(duration * 1000, 3),
                 },
@@ -259,6 +285,11 @@ class ToolOrchestrator:
             return self.execute("open_application", {"app_name": "notepad"}, provider="fast_route")
         if "create" in low and "youtube.txt" in low:
             return self.execute("create_file", {"path": "YouTube.txt"}, provider="fast_route")
+        critical_confirm = re.match(r"^confirm\s+critical\s+([A-Za-z0-9_-]+)$", query, re.I)
+        if critical_confirm:
+            return self.confirm(critical_confirm.group(1),
+                                origin=PermissionManager.LOCAL_INTERACTIVE,
+                                strong_confirmation=True)
         confirm_match = re.match(r"^(?:confirm|yes|approve)\s+([A-Za-z0-9_-]+)$", query, re.I)
         if confirm_match:
             return self.confirm(confirm_match.group(1))
@@ -272,9 +303,14 @@ class ToolOrchestrator:
                 return self.execute(spec.name, {}, provider="fast_route")
         return {"ok": False, "status": "unhandled", "error": f"No fast route found for '{query}'"}
 
-    def confirm(self, confirmation_id: str) -> Dict[str, Any]:
+    def confirm(self, confirmation_id: str, *,
+                origin: str = PermissionManager.LOCAL_INTERACTIVE,
+                strong_confirmation=False) -> Dict[str, Any]:
         try:
-            request = self.permissions.confirm(confirmation_id)
+            request = self.permissions.confirm(
+                confirmation_id, origin=origin,
+                strong_confirmation=strong_confirmation,
+            )
         except Exception:
             return self._failure("denied", "authorization_lookup_failed", "Authorization lookup failed")
         if not request:
@@ -287,16 +323,25 @@ class ToolOrchestrator:
             return self._failure("denied", "authorization_lookup_failed", "Tool authorization lookup failed")
         if spec is None or not spec.available:
             return self._failure("denied", "tool_unavailable", "Tool is no longer available")
-        if spec.risk != request.get("risk") or spec.version != request.get("version") or spec.risk not in {"normal", "confirm"}:
+        if spec.risk != request.get("risk") or spec.version != request.get("version") or spec.risk not in {"read_only", "normal", "confirm"}:
             return self._failure("denied", "confirmation_stale", "This confirmation is no longer valid")
-        if not self.permissions.is_authorized(spec):
+        if self.permissions.approval_level(spec, request.get("arguments")) != request.get("approval_level", "standard"):
+            return self._failure("denied", "confirmation_stale", "This approval strength is no longer valid")
+        if not self.permissions.is_authorized(spec, origin=origin):
             return self._failure("denied", "permission_missing", "Required host permission is no longer granted")
         args = dict(request["arguments"])
         try:
             spec.validate_arguments(args)
         except (TypeError, ValueError, KeyError):
             return self._failure("denied", "confirmation_invalid", "Confirmed arguments are no longer valid")
-        if request["name"] in {"write_file", "create_file"}:
+        try:
+            decision, _reason = self.permissions.decision(spec, args, origin=origin)
+        except Exception:
+            return self._failure("denied", "authorization_policy_error", "Authorization policy evaluation failed")
+        if decision not in {"allow", "confirm"}:
+            return self._failure("denied", "confirmation_stale", "This action is no longer authorized")
+        if request["name"] in {"write_file", "create_file", "read_file", "inspect_file",
+                               "extract_pdf_text", "delete_directory", "delete_file"}:
             args["confirmed"] = True
         call_id = request.get("call_id") or str(uuid.uuid4())
         started = time.perf_counter()
@@ -310,5 +355,6 @@ class ToolOrchestrator:
         duration = time.perf_counter() - started
         result.setdefault("status", "succeeded" if result.get("ok") else "failed")
         result["execution_duration"] = duration
-        self._publish(call_id, spec.name, "confirmation", result, duration)
+        self._publish(call_id, spec.name, "confirmation", result, duration,
+                      origin=origin)
         return result

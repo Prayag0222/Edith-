@@ -19,7 +19,8 @@ class LearningEngine:
     def analyze(self):
         with get_connection() as connection:
             rows = connection.execute("""
-                SELECT id, tool_names, task_outcome, outcome_evidence
+                SELECT id, tool_names, task_outcome, outcome_evidence,
+                       execution_evidence, strategy_name
                 FROM experience_traces
                 WHERE task_outcome IN ('succeeded', 'failed')
                   AND outcome_evidence IS NOT NULL
@@ -30,53 +31,77 @@ class LearningEngine:
             for row in rows:
                 try:
                     evidence = json.loads(row["outcome_evidence"])
-                    tools = sorted(set(json.loads(row["tool_names"])))
+                    legacy_tools = json.loads(row["tool_names"])
+                    steps = json.loads(row["execution_evidence"] or "[]")
                 except (TypeError, ValueError):
                     continue
                 if evidence.get("verified") is not True or not evidence.get("source"):
                     continue
                 # Empty tool selections do not describe a reusable strategy.
+                ordered_tools = []
+                for step in steps:
+                    if step.get("status") == "succeeded" and step.get("tool_name"):
+                        ordered_tools.append(step["tool_name"])
+                tools = ordered_tools or sorted(set(legacy_tools))
                 if not tools:
                     continue
-                key = json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
-                groups.setdefault(key, {"tools": tools, "success": [], "failure": []})[
+                strategy_name = str(row["strategy_name"] or "unspecified")
+                key = (json.dumps(tools, ensure_ascii=False, separators=(",", ":"))
+                       if strategy_name == "unspecified" and not steps else
+                       json.dumps({"strategy": strategy_name, "tools": tools},
+                                  ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+                groups.setdefault(key, {"tools": tools, "strategy": strategy_name,
+                                        "success": [], "failure": []})[
                     "success" if row["task_outcome"] == "succeeded" else "failure"
                 ].append(row["id"])
 
             candidates = []
             for key, group in groups.items():
                 total = len(group["success"]) + len(group["failure"])
-                confidence = len(group["success"]) / total if total else 0.0
-                strategy_key = hashlib.sha256(key.encode("utf-8")).hexdigest()
+                success_confidence = len(group["success"]) / total if total else 0.0
+                if len(group["success"]) >= self.MIN_SUCCESS_TRACES and success_confidence >= self.MIN_CONFIDENCE:
+                    candidate_type = "successful_strategy"
+                    confidence = success_confidence
+                    supporting, contradictory = group["success"], group["failure"]
+                    strategy_key = hashlib.sha256(key.encode("utf-8")).hexdigest()
+                elif len(group["failure"]) >= 2 and (1.0 - success_confidence) >= self.MIN_CONFIDENCE:
+                    candidate_type = "repeated_failure_pattern"
+                    confidence = 1.0 - success_confidence
+                    supporting, contradictory = group["failure"], group["success"]
+                    strategy_key = hashlib.sha256(("failure:" + key).encode("utf-8")).hexdigest()
+                else:
+                    continue
                 candidate_id = connection.execute("""
                     SELECT id FROM learning_candidates WHERE strategy_key = ?
                 """, (strategy_key,)).fetchone()
                 if candidate_id is None:
                     if (
-                        len(group["success"]) < self.MIN_SUCCESS_TRACES
+                        (candidate_type == "successful_strategy" and len(group["success"]) < self.MIN_SUCCESS_TRACES)
+                        or (candidate_type == "repeated_failure_pattern" and len(group["failure"]) < 2)
                         or confidence < self.MIN_CONFIDENCE
                     ):
                         continue
                     cursor = connection.execute("""
                         INSERT INTO learning_candidates (
-                            strategy_key, tool_names, confidence
-                        ) VALUES (?, ?, ?)
-                    """, (strategy_key, key, confidence))
+                            strategy_key, candidate_type, tool_names, confidence
+                        ) VALUES (?, ?, ?, ?)
+                    """, (strategy_key, candidate_type,
+                          json.dumps(group["tools"], ensure_ascii=False), confidence))
                     candidate_id = cursor.lastrowid
                 else:
                     candidate_id = candidate_id["id"]
                     connection.execute("""
                         UPDATE learning_candidates
-                        SET confidence = ?, updated_at = CURRENT_TIMESTAMP
+                        SET confidence = ?, candidate_type = ?, updated_at = CURRENT_TIMESTAMP
                         WHERE id = ? AND status = 'candidate'
-                    """, (confidence, candidate_id))
-                for trace_id in group["success"]:
+                    """, (confidence, candidate_type, candidate_id))
+                for trace_id in supporting:
                     connection.execute("""
                         INSERT OR IGNORE INTO learning_candidate_evidence
                             (candidate_id, trace_id, evidence_role)
                         VALUES (?, ?, 'supporting')
                     """, (candidate_id, trace_id))
-                for trace_id in group["failure"]:
+                for trace_id in contradictory:
                     connection.execute("""
                         INSERT OR IGNORE INTO learning_candidate_evidence
                             (candidate_id, trace_id, evidence_role)

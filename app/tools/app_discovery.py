@@ -25,6 +25,7 @@ import os
 import re
 import threading
 import time
+import shlex
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Dict, List, Optional
@@ -67,6 +68,12 @@ class DiscoveredApplication:
 
     @property
     def key(self) -> str:
+        executable = os.path.normcase(os.path.normpath(self.executable))
+        arguments = str(self.arguments or "").strip()
+        return os.path.normcase(os.path.normpath(executable)) + ("\0" + arguments if arguments else "")
+
+    @property
+    def executable_key(self) -> str:
         return os.path.normcase(os.path.normpath(self.executable))
 
     @property
@@ -313,6 +320,70 @@ def _discover_path(index: ApplicationIndex) -> int:
     return discovered
 
 
+def _discover_start_apps(index: ApplicationIndex) -> int:
+    """Discover packaged Windows applications exposed by Get-StartApps."""
+    if os.name != "nt":
+        return None
+
+    import json
+    import shutil
+    import subprocess
+
+    explorer = shutil.which("explorer.exe")
+    if not explorer:
+        windows_dir = _expand("%WINDIR%")
+        candidate = os.path.join(windows_dir, "explorer.exe")
+        explorer = candidate if os.path.isfile(candidate) else ""
+    if not explorer:
+        return None
+
+    command = "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+
+    try:
+        rows = json.loads(completed.stdout or "[]")
+    except json.JSONDecodeError:
+        return None
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list):
+        return None
+
+    discovered = 0
+    for row in rows[:500]:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("Name") or "").strip()[:256]
+        app_id = str(row.get("AppID") or "").strip()[:512]
+        if not name or not app_id or "\x00" in app_id:
+            continue
+        entry = DiscoveredApplication(
+            name=name,
+            executable=explorer,
+            aliases=_derive_aliases(name, name),
+            arguments=f"shell:AppsFolder\\{app_id}",
+            source="packaged",
+            source_path="Get-StartApps",
+        )
+        if index.add(entry):
+            discovered += 1
+    return discovered
+
+
 def build_index(collectors=None) -> ApplicationIndex:
     """Collect applications from every supported Windows source."""
     started = time.perf_counter()
@@ -322,6 +393,7 @@ def build_index(collectors=None) -> ApplicationIndex:
         "app_paths": _discover_app_paths,
         "uninstall": _discover_uninstall,
         "path": _discover_path,
+        "packaged": _discover_start_apps,
     }
     for source, collector in collectors.items():
         try:
@@ -420,6 +492,45 @@ def resolve(query: str, index: ApplicationIndex) -> Resolution:
     cleaned = str(query or "").strip().lower()
     if not cleaned:
         return Resolution("not_found", reason="No application name was provided")
+
+    # A fully qualified executable path is a stronger identifier than an
+    # alias or fuzzy display-name match, which may be ambiguous (for example,
+    # multiple PATH shims named notepad.exe).
+    normalized_path = os.path.normcase(os.path.normpath(os.path.expandvars(str(query).strip().strip('"'))))
+    exact_paths = [entry for entry in index.entries if entry.executable_key == normalized_path]
+    exact_path_unique = {entry.executable_key: entry for entry in exact_paths}
+    if len(exact_path_unique) == 1:
+        entry = next(iter(exact_path_unique.values()))
+        return Resolution("resolved", application=entry,
+                          matches=(Match(entry, 1.0, "exact_executable_path"),),
+                          reason="exact_executable_path")
+    if len(exact_paths) > 1:
+        return Resolution("ambiguous", matches=tuple(Match(entry, 1.0, "exact_executable_path")
+                                                       for entry in exact_paths),
+                          reason="Executable path appears more than once in the application inventory")
+
+    # Exact display names are stronger than fuzzy/substring matches. Collapse
+    # duplicate records that resolve to the same executable; distinct
+    # installations remain genuinely ambiguous.
+    exact_name_entries = [
+        entry for entry in index.entries
+        if entry.name.strip().casefold() == cleaned
+    ]
+    exact_name_executables = {
+        entry.executable_key: entry for entry in exact_name_entries
+    }
+    if len(exact_name_executables) == 1:
+        entry = next(iter(exact_name_executables.values()))
+        return Resolution("resolved", application=entry,
+                          matches=(Match(entry, 1.0, "exact_name"),),
+                          reason="exact_name")
+    if len(exact_name_executables) > 1:
+        matches = tuple(
+            Match(entry, 1.0, "exact_name")
+            for entry in exact_name_executables.values()
+        )
+        return Resolution("ambiguous", matches=matches,
+                          reason=f"'{query}' matches multiple installed applications")
 
     scored = []
     for entry in index.entries:

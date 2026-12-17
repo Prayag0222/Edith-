@@ -109,12 +109,12 @@ class ToolAuthorizationTests(unittest.TestCase):
         blocked_router = ToolOrchestrator(blocked_registry)
         self.assertEqual(blocked_router.fast_route("set volume to 31")["status"], "denied")
 
-    def test_direct_unregistered_delete_helper_remains_hard_blocked(self):
+    def test_direct_delete_helper_requires_confirmation_marker(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             target = Path(temp_dir) / "keep.txt"
             target.write_text("preserve", encoding="utf-8")
-            result = file_tools.delete_file(str(target), confirmed=True)
-            self.assertTrue(result["blocked"])
+            result = file_tools.delete_file(str(target), confirmed=False)
+            self.assertEqual(result["status"], "confirmation_required")
             self.assertEqual(target.read_text(encoding="utf-8"), "preserve")
 
     def test_mcp_direct_call_is_denied_without_registered_policy(self):

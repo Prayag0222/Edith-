@@ -2,43 +2,46 @@
 
 ## Purpose and boundary
 
-The first Learning Engine pass turns repeated, explicitly verified experience
-outcomes into reviewable strategy candidates. It does not train model weights,
-rewrite prompts, execute tools, or modify assistant behavior. It runs only when
-`LearningEngine.analyze()` is explicitly called; it is not on the response path.
+The Learning Engine turns repeated, explicitly verified experience outcomes
+into reviewable strategy and failure-pattern candidates. It does not train
+model weights, rewrite prompts, execute tools, or modify assistant behavior.
+It runs only when `LearningEngine.analyze()` is explicitly called; it is not on
+the response path.
 
 ## Evidence and rule
 
 `app/experience/learning.py` reads `experience_traces` and accepts only rows
 whose task outcome is `succeeded` or `failed` and whose `outcome_evidence`
-contains a non-empty source and `verified=true`. It groups rows by their
-non-empty, sorted, unique tool-name set. A group can create a candidate when it
-has at least two successful traces and its success ratio is at least 0.67.
+contains a non-empty source and `verified=true`. It groups rows by ordered
+tool sequence and strategy label when available; legacy traces use the sorted
+tool-name set. Successful strategies require at least two successful traces
+and a success ratio of at least 0.67. Repeated failure patterns require at
+least two verified failed traces and a failure ratio of at least 0.67.
 The ratio is confidence for this observed association, not proof that the
 tools caused the outcome.
 
-Each candidate stores the tool set, confidence, status, and timestamps.
+Each candidate stores its type, tool sequence, confidence, status, and timestamps.
 `learning_candidate_evidence` retains trace IDs and labels successes as
-supporting and explicit failures as contradictory. Unknown outcomes and
-response generation status are never treated as task labels. Repeated analysis
+supporting and explicit failures as contradictory; evidence roles are reversed
+for repeated failure patterns. Unknown outcomes and response generation status
+are never treated as task labels. Repeated analysis
 uses unique trace references and does not inflate evidence counts. New
 verified traces can update an unreviewed candidate; review status is retained.
 
 Candidates are user-reviewed with `review(candidate_id, "accepted")` or
 `review(candidate_id, "rejected")`. Acceptance does not make the candidate an
-active strategy or user fact. A later phase must define how accepted
-strategies are evaluated and retrieved before they can influence execution.
+active strategy or user fact. Model recommendations are generated separately
+from repeated live IA-04 evaluations and never change the active route.
 
 ## Capability boundaries
 
-- **Pattern detection:** implemented narrowly. The engine detects repeated
-  associations between an identical recorded tool set and verified outcomes.
+- **Pattern detection:** repeated ordered strategy/tool patterns and failure
+  patterns are reviewable; they remain descriptive associations, not causes.
 - **Strategy evaluation:** not implemented. The confidence value is a
   descriptive success ratio over this group; there is no baseline, controlled
   comparison, or task-normalized evaluation.
 - **Causal reasoning:** not implemented. The evidence does not establish that
-  a tool set caused success or failure, and tools are not ordered in current
-  traces.
+  a strategy caused success or failure.
 - **Strategy adaptation:** not implemented. Accepted candidates are review
   records only; they are not retrieved for tasks, activated, or used to change
   tool selection, prompts, or assistant behavior.
@@ -55,7 +58,9 @@ execution policy.
 - `LearningEngine.review(candidate_id, decision)` records one explicit review.
 
 The analyzer stores no prompts, responses, or summaries. Candidate generation
-uses only verified outcomes and tool names. Live assistant traces currently
+uses only verified outcomes and tool names. IA-09 traces add task/model/step
+correlation, verification source, recovery count and best-effort resource deltas;
+raw prompts, arguments and results remain omitted.
 have an empty tool list and unknown task outcome, so they do not qualify.
 
 ## Storage and compatibility

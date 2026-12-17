@@ -1,5 +1,7 @@
 import os
 import subprocess
+import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -45,7 +47,7 @@ def _capture_screen_native(region=None):
     if os.name != "nt":
         return None
     import tempfile
-    target = Path(tempfile.gettempdir()) / "edith_screen_capture.png"
+    target = Path(tempfile.gettempdir()) / f"edith_screen_capture_{uuid.uuid4().hex}.png"
     bounds = ""
     if region:
         bounds = (
@@ -115,7 +117,6 @@ def capture_screen(region=None, save_path: str = ""):
     if image is None:
         native = _capture_screen_native(monitor)
         if native:
-            target_path = native
             capture_method = "windows_gdi"
             if save_path:
                 target_path = str(Path(save_path).expanduser().resolve())
@@ -127,6 +128,12 @@ def capture_screen(region=None, save_path: str = ""):
                     target_path = str(target)
                 except Exception:
                     target_path = native
+            else:
+                target_path = None
+                try:
+                    Path(native).unlink(missing_ok=True)
+                except OSError:
+                    pass
             return {"ok": True, "captured": True, "capture_method": capture_method,
                     "path": target_path, "active_window": get_active_window()}
         return {"ok": False, "error": "Screen capture unavailable",
@@ -155,40 +162,64 @@ def capture_screen(region=None, save_path: str = ""):
 
 
 def read_screen(region=None, language: str = "eng", save_path: str = ""):
+    temporary = ""
+    requested_path = str(save_path or "").strip()
+    if not requested_path:
+        temporary = str(Path(tempfile.gettempdir()) / f"edith_ocr_{uuid.uuid4().hex}.png")
+        save_path = temporary
     capture = capture_screen(region=region, save_path=save_path)
     if not capture.get("ok"):
+        if temporary:
+            Path(temporary).unlink(missing_ok=True)
         return capture
     path = capture.get("path")
     if not path:
-        return {"ok": True, "captured": True,
-                "text": "", "ocr": "not_available",
-                "active_window": capture.get("active_window"),
-                "note": "Screen captured in memory; save_path is required for OCR"}
-    try:
-        import importlib
-        pytesseract = importlib.import_module("pytesseract")
-        pillow = importlib.import_module("PIL")
-        Image = pillow.Image
-        with Image.open(path) as image:
-            text = pytesseract.image_to_string(image, lang=str(language or "eng")).strip()
-        return {"ok": True, "captured": True, "ocr": "available",
-                "text": text, "path": path,
+        if temporary:
+            Path(temporary).unlink(missing_ok=True)
+        return {"ok": False, "captured": True,
+                "error": "Screen image could not be made available to OCR",
                 "active_window": capture.get("active_window")}
-    except Exception:
-        pass
     try:
-        from rapidocr_onnxruntime import RapidOCR
-        engine = RapidOCR()
-        result, _ = engine(path)
-        text = "\n".join(str(line[1]) for line in (result or []) if len(line) > 1).strip()
-        return {"ok": True, "captured": True, "ocr": "rapidocr",
-                "text": text, "path": path,
-                "active_window": capture.get("active_window")}
-    except Exception:
-        return {"ok": True, "captured": True, "ocr": "unavailable",
-                "text": "", "path": path,
-                "active_window": capture.get("active_window"),
-                "error": "OCR unavailable; screen image was captured"}
+        try:
+            import importlib
+            pytesseract = importlib.import_module("pytesseract")
+            pillow = importlib.import_module("PIL")
+            Image = pillow.Image
+            with Image.open(path) as image:
+                text = pytesseract.image_to_string(image, lang=str(language or "eng")).strip()
+            result = {"ok": True, "captured": True, "ocr": "available",
+                      "text": text[:12000], "active_window": capture.get("active_window")}
+            if requested_path:
+                result["path"] = path
+            return result
+        except Exception:
+            pass
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            engine = RapidOCR()
+            result, _ = engine(path)
+            text = "\n".join(str(line[1]) for line in (result or []) if len(line) > 1).strip()
+            output = {"ok": True, "captured": True, "ocr": "rapidocr",
+                      "text": text[:12000], "active_window": capture.get("active_window")}
+            if requested_path:
+                output["path"] = path
+            return output
+        except Exception:
+            output = {"ok": True, "captured": True, "ocr": "unavailable",
+                      "text": "", "active_window": capture.get("active_window"),
+                      "error": ("OCR unavailable; image was saved" if requested_path else
+                                "OCR unavailable; temporary image was discarded")}
+            if requested_path:
+                output["path"] = path
+            return output
+    finally:
+        if not requested_path:
+            for candidate in (temporary, capture.get("path")):
+                if candidate:
+                    try:
+                        Path(candidate).unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
 
 def open_folder(path: str = ""):
