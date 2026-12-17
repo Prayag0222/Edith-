@@ -1,5 +1,7 @@
 import ctypes
+import ctypes.wintypes
 import datetime
+import logging
 import os
 import shutil
 import subprocess
@@ -7,6 +9,11 @@ import urllib.parse
 import webbrowser
 import importlib
 import threading
+import shlex
+import time
+from app.tools.app_discovery import resolve_application, application_registry
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_dict(ok: bool, **values):
@@ -71,60 +78,94 @@ def get_active_window_title():
 def open_application(app_name: str):
     raw_name = str(app_name).strip()
     name = raw_name.lower()
+    logger.info(f"Attempting to open application: {name}")
     if not name:
         return _safe_dict(False, error="Application name is required")
-    aliases = {
-        "vscode": ["code", "Code.exe"],
-        "vs code": ["code", "Code.exe"],
-        "code": ["code", "Code.exe"],
-        "chrome": ["chrome", "chrome.exe"],
-        "edge": ["msedge", "msedge.exe"],
-        "notepad": ["notepad.exe", "notepad"],
-        "calculator": ["calc.exe", "calculator"],
-        "explorer": ["explorer.exe"],
-        "terminal": ["wt.exe", "cmd.exe"],
-        "spotify": ["spotify", "spotify.exe"],
-    }
-    relative_paths = {
-        "vscode": [
-            ("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"),
-        ],
-        "chrome": [
-            ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
-            ("PROGRAMFILES(X86)", r"Google\Chrome\Application\chrome.exe"),
-            ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
-        ],
-        "edge": [
-            ("PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
-            ("PROGRAMFILES(X86)", r"Microsoft\Edge\Application\msedge.exe"),
-        ],
-        "spotify": [
-            ("LOCALAPPDATA", r"Microsoft\WindowsApps\Spotify.exe"),
-        ],
-    }
-    expanded = []
-    for candidate in aliases.get(name, [raw_name]):
-        candidate = os.path.expandvars(str(candidate))
-        candidate = str(candidate).replace("~", str(os.path.expanduser("~")))
-        resolved = shutil.which(candidate) if not os.path.isabs(candidate) else candidate
-        if resolved:
-            expanded.append(resolved)
-        elif os.path.isfile(candidate):
-            expanded.append(candidate)
-    for environment_name, relative_path in relative_paths.get(name, []):
-        environment_value = os.getenv(environment_name)
-        if environment_value:
-            candidate = os.path.join(environment_value, relative_path)
-            if os.path.isfile(candidate):
-                expanded.append(candidate)
-    expanded = list(dict.fromkeys(expanded))
+
+    outcome = application_registry.resolve(raw_name)
+    if outcome.status == "ambiguous":
+        matches = [
+            {"name": item.application.name, "executable": item.application.executable,
+             "source": item.application.source}
+            for item in outcome.matches
+        ]
+        return _safe_dict(False, status="ambiguous", app=name,
+                          error="Application name is ambiguous",
+                          reason=outcome.reason, matches=matches)
+    if outcome.status != "resolved" or outcome.application is None:
+        return _safe_dict(False, status="not_found", app=name,
+                          error=f"Application '{raw_name}' was not found via dynamic discovery",
+                          reason=outcome.reason)
+
+    resolved_app = outcome.application
+    executable = os.path.normpath(os.path.expandvars(resolved_app.executable))
+    if not os.path.isfile(executable) or not executable.lower().endswith((".exe", ".bat", ".cmd", ".com")):
+        return _safe_dict(False, status="invalid_executable", app=name,
+                          error="Resolved executable is missing or invalid",
+                          executable=executable)
+
+    process_name = os.path.splitext(os.path.basename(executable))[0].lower()
+    running = []
+    if resolved_app.source != "packaged":
+        try:
+            import psutil
+            target_name = str(resolved_app.process_name or "").casefold()
+            for proc in psutil.process_iter(["pid", "name", "exe"]):
+                try:
+                    info = proc.info
+                    exe = str(info.get("exe") or "")
+                    name_matches = (
+                        os.path.normcase(os.path.normpath(exe)) == os.path.normcase(os.path.normpath(executable))
+                        if exe else str(info.get("name") or "").casefold() == target_name
+                    )
+                    if name_matches:
+                        running.append({"pid": int(info["pid"]), "name": str(info.get("name") or "")})
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+        except Exception:
+            pass
+    if running:
+        return _safe_dict(True, status="already_running", app=name,
+                          executable=executable, processes=running,
+                          already_running=True)
+
     try:
-        for executable in expanded:
-            subprocess.Popen([executable], shell=False)
-            return _safe_dict(True, app=name, executable=executable)
+        arguments = shlex.split(resolved_app.arguments, posix=False) if resolved_app.arguments else []
+        command = [executable, *[arg.strip('"') for arg in arguments]]
+        logger.info("Launching %s via %s", name, executable)
+        process = subprocess.Popen(
+            command,
+            shell=False,
+            cwd=resolved_app.working_directory or None,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+        pid = int(process.pid)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                if process.poll() is not None:
+                    return _safe_dict(False, status="launch_failed", app=name,
+                                      executable=executable, error="Application exited immediately")
+            except Exception:
+                pass
+            try:
+                import psutil
+                proc = psutil.Process(pid)
+                if proc.is_running():
+                    children = [child.pid for child in proc.children(recursive=True)]
+                    return _safe_dict(True, status="launched", app=name,
+                                      executable=executable, pid=pid,
+                                      child_process_ids=children,
+                                      already_running=False)
+            except Exception:
+                time.sleep(0.1)
+        return _safe_dict(True, status="launched", app=name,
+                          executable=executable, pid=pid,
+                          already_running=False)
     except Exception as exc:
-        return _safe_dict(False, app=name, error=str(exc))
-    return _safe_dict(False, app=name, error="Application was not found")
+        logger.error("Error launching %s: %s", name, exc)
+        return _safe_dict(False, status="launch_failed", app=name,
+                          executable=executable, error=str(exc))
 
 
 def control_volume(action: str, steps: int = 5):
@@ -485,6 +526,30 @@ def list_processes(limit: int = 25):
         return _safe_dict(False, error="Process listing unavailable")
 
 
+def get_environment_snapshot(section: str = "summary", refresh: bool = False):
+    """Return bounded read-only host context through the IA-05 inventory."""
+    from app.environment.discovery import EnvironmentInventory
+    # Share one process-local inventory cache; section names are allowlisted.
+    global _environment_inventory
+    try:
+        inventory = _environment_inventory
+    except NameError:
+        _environment_inventory = EnvironmentInventory()
+        inventory = _environment_inventory
+    snapshot = inventory.snapshot(refresh=bool(refresh)).as_dict()
+    sections = snapshot["sections"]
+    selected = {
+        "summary": {key: sections[key] for key in ("system", "runtimes") if key in sections},
+        "applications": {key: sections[key] for key in ("applications", "windows") if key in sections},
+        "processes": {key: sections[key] for key in ("processes", "system") if key in sections},
+        "development": {key: sections[key] for key in ("workspace", "runtimes", "system") if key in sections},
+    }
+    if section not in selected:
+        return _safe_dict(False, error="Unknown environment section")
+    return _safe_dict(True, collected_at=snapshot["collected_at"],
+                      sections=selected[section], source_status=snapshot["source_status"])
+
+
 def close_process(pid: int = 0, name: str = ""):
     protected_names = {
         "system", "registry", "smss.exe", "csrss.exe", "wininit.exe",
@@ -498,7 +563,13 @@ def close_process(pid: int = 0, name: str = ""):
                 return _safe_dict(False, error="This process is protected")
             proc = psutil.Process(pid)
             proc.terminate()
-            return _safe_dict(True, pid=pid)
+            try:
+                proc.wait(timeout=5)
+                terminated = not proc.is_running()
+            except psutil.TimeoutExpired:
+                terminated = False
+            return _safe_dict(bool(terminated), pid=pid, terminated=terminated,
+                              error=None if terminated else "Process did not terminate within 5 seconds")
         if name:
             import psutil
             closed = []
@@ -508,7 +579,7 @@ def close_process(pid: int = 0, name: str = ""):
             for proc in psutil.process_iter(["name"]):
                 try:
                     process_name = str(proc.info.get("name") or "").lower()
-                    if needle in process_name:
+                    if process_name == needle:
                         if proc.pid <= 4 or proc.pid == os.getpid() or process_name in protected_names:
                             continue
                         proc.terminate()
@@ -519,6 +590,134 @@ def close_process(pid: int = 0, name: str = ""):
     except Exception as exc:
         return _safe_dict(False, error=str(exc))
     return _safe_dict(False, error="Provide pid or process name")
+
+
+def close_application(app_name: str):
+    """Close only processes associated with one resolved application entry."""
+    raw_name = str(app_name or "").strip()
+    if not raw_name:
+        return _safe_dict(False, error="Application name is required")
+    outcome = application_registry.resolve(raw_name)
+    if outcome.status == "ambiguous":
+        return _safe_dict(False, status="ambiguous", error="Application name is ambiguous",
+                          reason=outcome.reason)
+    if outcome.status != "resolved" or outcome.application is None:
+        return _safe_dict(False, status="not_found", error="Application was not resolved")
+
+    application = outcome.application
+    executable = os.path.normpath(os.path.expandvars(application.executable))
+    target_name = str(application.process_name or "").casefold()
+    protected_names = {
+        "system", "registry", "smss.exe", "csrss.exe", "wininit.exe",
+        "lsass.exe", "services.exe", "svchost.exe", "dwm.exe",
+    }
+    try:
+        import psutil
+        targets = []
+        for proc in psutil.process_iter(["pid", "name", "exe"]):
+            try:
+                info = proc.info
+                exe = str(info.get("exe") or "")
+                process_name = str(info.get("name") or "").casefold()
+                matches = (
+                    os.path.normcase(os.path.normpath(exe)) == os.path.normcase(os.path.normpath(executable))
+                    if exe else process_name == target_name
+                )
+                if matches and proc.pid > 4 and proc.pid != os.getpid() and process_name not in protected_names:
+                    targets.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        if not targets:
+            return _safe_dict(True, status="not_running", app=raw_name, closed=[])
+
+        closed = []
+        errors = []
+        for proc in targets:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+                closed.append(proc.pid)
+            except psutil.TimeoutExpired:
+                errors.append({"pid": proc.pid, "error": "termination_timeout"})
+            except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+                errors.append({"pid": proc.pid, "error": type(exc).__name__})
+        return _safe_dict(not errors, status="closed" if not errors else "partial",
+                          app=raw_name, closed=closed, errors=errors)
+    except Exception as exc:
+        return _safe_dict(False, status="close_failed", app=raw_name, error=str(exc))
+
+
+def get_application_windows(app_name: str):
+    """Enumerate visible top-level Windows owned by one resolved application's process tree."""
+    raw_name = str(app_name or "").strip()
+    if os.name != "nt":
+        return _safe_dict(False, error="Windows window enumeration is unavailable")
+    outcome = application_registry.resolve(raw_name)
+    if outcome.status == "ambiguous":
+        return _safe_dict(False, status="ambiguous", error="Application name is ambiguous",
+                          reason=outcome.reason)
+    if outcome.status != "resolved" or outcome.application is None:
+        return _safe_dict(False, status="not_found", error="Application was not resolved")
+
+    application = outcome.application
+    executable = os.path.normpath(os.path.expandvars(application.executable))
+    process_ids = set()
+    try:
+        import psutil
+        for proc in psutil.process_iter(["pid", "name", "exe"]):
+            try:
+                info = proc.info
+                exe = str(info.get("exe") or "")
+                process_name = str(info.get("name") or "").casefold()
+                matches = (
+                    os.path.normcase(os.path.normpath(exe)) == os.path.normcase(os.path.normpath(executable))
+                    if exe else process_name == str(application.process_name or "").casefold()
+                )
+                if matches:
+                    process_ids.add(proc.pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+    except Exception:
+        pass
+
+    try:
+        user32 = ctypes.windll.user32
+        get_pid = user32.GetWindowThreadProcessId
+        get_pid.argtypes = [ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.DWORD)]
+        get_pid.restype = ctypes.wintypes.DWORD
+        callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        windows = []
+
+        def visit(hwnd, _):
+            if user32.IsWindowVisible(hwnd):
+                pid = ctypes.wintypes.DWORD()
+                get_pid(hwnd, ctypes.byref(pid))
+                if pid.value in process_ids:
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length:
+                        title = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, title, length + 1)
+                        windows.append({
+                            "hwnd": int(hwnd),
+                            "pid": pid.value,
+                            "title": title.value[:500],
+                            "minimized": bool(user32.IsIconic(hwnd)),
+                        })
+            return True
+
+        user32.EnumWindows(callback_type(visit), 0)
+        if len(windows) == 0:
+            status = "not_found"
+        elif len(windows) == 1:
+            status = "resolved"
+        else:
+            titles = {row["title"] for row in windows}
+            status = "resolved" if len(titles) == 1 else "ambiguous"
+        return _safe_dict(True, status=status, app=raw_name, windows=windows,
+                          process_ids=sorted(process_ids),
+                          reason="Multiple distinct top-level titles are associated" if status == "ambiguous" else "")
+    except Exception as exc:
+        return _safe_dict(False, status="enumeration_failed", app=raw_name, error=str(exc))
 
 
 def open_website(query_or_url: str):

@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "evaluation": "model",
+  "created_at": "2026-12-15T13:48:33.675153+00:00",
+  "provenance": "live",
+  "case_set": {
+    "version": "1.0.0",
+    "sha256": "65fe8a0fb33a7ea64253c5a2311151d85a2f71e282501605b4e4f95cfc0b378a"
+  },
+  "subject": {
+    "provider": "ollama",
+    "model": "edith:latest",
+    "runtime": "ollama",
+    "local": true
+  },
+  "hardware": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "processor": "Intel64 Family 6 Model 141 Stepping 1, GenuineIntel",
+    "logical_cpu_count": 12,
+    "physical_cpu_count": 6,
+    "memory_total_bytes": 16889200640,
+    "gpu": "not_measured"
+  },
+  "repeats": 1,
+  "summary": {
+    "trials": 4,
+    "pass_rate": 1.0,
+    "reliability": null,
+    "mean_latency_ms": 2954.382,
+    "p50_latency_ms": 2737.19
+  },
+  "by_category": {
+    "context_handling": {
+      "trials": 1,
+      "pass_rate": 1.0,
+      "reliability": null,
+      "mean_latency_ms": 2505.369,
+      "p50_latency_ms": 2505.369
+    },
+    "instruction_following": {
+      "trials": 1,
+      "pass_rate": 1.0,
+      "reliability": null,
+      "mean_latency_ms": 2822.16,
+      "p50_latency_ms": 2822.16
+    },
+    "reasoning": {
+      "trials": 1,
+      "pass_rate": 1.0,
+      "reliability": null,
+      "mean_latency_ms": 3837.781,
+      "p50_latency_ms": 3837.781
+    },
+    "structured_output": {
+      "trials": 1,
+      "pass_rate": 1.0,
+      "reliability": null,
+      "mean_latency_ms": 2652.22,
+      "p50_latency_ms": 2652.22
+    }
+  },
+  "resource": {
+    "sample_count": 4,
+    "mean_process_rss_delta_bytes": 1729536,
+    "mean_system_available_memory_delta_bytes": -8919040,
+    "mean_system_cpu_percent_after": 10.93,
+    "scope": "VESPER process/system snapshot; external runtime and GPU may be omitted"
+  },
+  "cases": [
+    {
+      "case_id": "instruction-prefix",
+      "category": "instruction_following",
+      "trial": 1,
+      "passed": true,
+      "failure_code": null,
+      "error_type": null,
+      "latency_ms": 2822.16,
+      "format_mode": "prompt_only",
+      "usage": {
+        "prompt_eval_count": 22,
+        "eval_count": 13,
+        "total_duration": 731367500,
+        "load_duration": 5307700,
+        "prompt_eval_duration": 299150000,
+        "eval_duration": 412720000
+      }
+    },
+    {
+      "case_id": "reasoning-arithmetic",
+      "category": "reasoning",
+      "trial": 1,
+      "passed": true,
+      "failure_code": null,
+      "error_type": null,
+      "latency_ms": 3837.781,
+      "format_mode": "prompt_only",
+      "usage": {
+        "prompt_eval_count": 34,
+        "eval_count": 56,
+        "total_duration": 1806499800,
+        "load_duration": 4236400,
+        "prompt_eval_duration": 100707000,
+        "eval_duration": 1690827000
+      }
+    },
+    {
+      "case_id": "json-format",
+      "category": "structured_output",
+      "trial": 1,
+      "passed": true,
+      "failure_code": null,
+      "error_type": null,
+      "latency_ms": 2652.22,
+      "format_mode": "prompt_only",
+      "usage": {
+        "prompt_eval_count": 27,
+        "eval_count": 13,
+        "total_duration": 598299300,
+        "load_duration": 3211100,
+        "prompt_eval_duration": 100840000,
+        "eval_duration": 484282000
+      }
+    },
+    {
+      "case_id": "context-recall",
+      "category": "context_handling",
+      "trial": 1,
+      "passed": true,
+      "failure_code": null,
+      "error_type": null,
+      "latency_ms": 2505.369,
+      "format_mode": "prompt_only",
+      "usage": {
+        "prompt_eval_count": 34,
+        "eval_count": 9,
+        "total_duration": 477792200,
+        "load_duration": 2682200,
+        "prompt_eval_duration": 99951000,
+        "eval_duration": 367499000
+      }
+    }
+  ]
+}

@@ -2,7 +2,6 @@ import re
 import queue
 import threading
 import logging
-import time
 from contextlib import ExitStack
 from pathlib import Path
 import psutil
@@ -28,7 +27,10 @@ from app.extensions.registry.capability_engine import CapabilityDiscoveryEngine
 from app.memory.service import MemoryService
 from app.memory.manager import MemoryManager
 from app.memory.workers.worker_manager import BackgroundMemoryWorker
-from app.tools.registry import registry as tool_registry
+from app.tools.registry import registry as tool_registry, orchestrator as tool_orchestrator
+from app.proactive import ProactiveService, ProactiveWorker
+from app.proactive.service import validate_user_consent_message
+from app.core.events import EventType, event_bus
 
 from app.voice.tts import SpeechChunk, TextToSpeech
 from app.voice_v2.engine import VoiceEngine
@@ -171,18 +173,21 @@ def play_startup_greeting_once(
     return True
 
 
-def system_monitor(extension_manager, capability_engine, lifecycle):
-    while not lifecycle.is_shutting_down:
-        # Resource monitoring
-        cpu = psutil.cpu_percent(interval=1)
-        mem = psutil.virtual_memory().percent
-        runtime_state.update_resource_status(cpu, mem)
-
-        # Extension monitoring
-        for ext_id in extension_manager.registry.keys():
-            runtime_state.update_extension_status(ext_id, {"active": ext_id in extension_manager.loaded_extensions})
-
-        time.sleep(10)
+def system_monitor(extension_manager, capability_engine, lifecycle, stop_event=None):
+    stop_event = stop_event or threading.Event()
+    while not stop_event.is_set() and not lifecycle.is_shutting_down:
+        try:
+            cpu = psutil.cpu_percent(interval=1)
+            mem = psutil.virtual_memory().percent
+            runtime_state.update_resource_status(cpu, mem)
+            for ext_id in extension_manager.registry.keys():
+                runtime_state.update_extension_status(
+                    ext_id, {"active": ext_id in extension_manager.loaded_extensions}
+                )
+        except Exception:
+            logger.exception("VESPER system monitor iteration failed")
+        if stop_event.wait(10):
+            break
 
 def run_assistant(
     edith,
@@ -523,6 +528,7 @@ def main():
         capability_engine = CapabilityDiscoveryEngine(
             tool_registry,
             extension_manager,
+            permission_manager=tool_orchestrator.permissions,
         )
 
         edith = EdithAssistant(
@@ -548,6 +554,14 @@ def main():
             llm,
         )
         cleanup.callback(memory_worker.close)
+
+        proactive_worker = ProactiveWorker(ProactiveService(
+            orchestrator=tool_orchestrator,
+            consent_validator=validate_user_consent_message,
+            subscribe_events=True,
+        ))
+        proactive_worker.start()
+        cleanup.callback(proactive_worker.close)
 
         conversation = ConversationService(
             memory,
@@ -580,8 +594,10 @@ def main():
             on_mode_change=update_tray_status,
         )
         cleanup.callback(lifecycle.shutdown)
+        system_monitor_stop = threading.Event()
 
         def request_shutdown():
+            system_monitor_stop.set()
             lifecycle.shutdown()
             ui.close()
 
@@ -595,6 +611,13 @@ def main():
             initial_status=lifecycle.mode,
         )
         cleanup.callback(tray.stop)
+
+        def show_proactive_suggestion(event):
+            if tray is not None:
+                tray.notify(event.data.get("title", "VESPER suggestion"),
+                            event.data.get("message", "A scheduled suggestion is ready."))
+
+        event_bus.subscribe(EventType.PROACTIVE_SUGGESTION, show_proactive_suggestion)
 
         voice.start()
         if not voice.get_stats().get("running"):
@@ -635,11 +658,19 @@ def main():
                 extension_manager,
                 capability_engine,
                 lifecycle,
+                system_monitor_stop,
             ),
             name="EDITH-System-Monitor",
             daemon=True,
         )
         system_monitor_thread.start()
+
+        def stop_system_monitor():
+            system_monitor_stop.set()
+            if system_monitor_thread.is_alive():
+                system_monitor_thread.join(timeout=3)
+
+        cleanup.callback(stop_system_monitor)
 
         # ----------------------------------------------
         # START ASSISTANT THREAD

@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 
 from app.core.config import settings
 from app.core.runtime_state import (
@@ -70,7 +71,7 @@ class ModelManager:
         # issue a fresh network round trip for every provider on every call.
         self._probe_cache: dict[str, tuple[float, bool]] = {}
         self._probe_ttl_seconds = 5.0
-        self._discover_inventory()
+        self.refresh_inventory()
         self._select_default()
 
     # --------------------------------------------------------------
@@ -101,6 +102,10 @@ class ModelManager:
                     authenticated=existing.authenticated,
                     reachable=existing.reachable,
                     inference_verified=existing.inference_verified,
+                    runtime=descriptor.runtime,
+                    context_capacity=descriptor.context_capacity or existing.context_capacity,
+                    modalities=descriptor.modalities or existing.modalities,
+                    hardware_requirements=descriptor.hardware_requirements or existing.hardware_requirements,
                 )
             self.state.register(descriptor)
 
@@ -118,9 +123,9 @@ class ModelManager:
                 model=ollama_model,
                 display_name=f"{ollama_model} (local)",
                 local=True,
+                runtime="ollama",
             )
             register(descriptor)
-            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True})
 
         online_base = settings.ONLINE_API_BASE_URL.strip()
         online_key = settings.ONLINE_API_KEY.strip()
@@ -134,9 +139,9 @@ class ModelManager:
                 model=online_model,
                 display_name=f"{online_model} (Groq)",
                 local=False,
+                runtime="openai-compatible",
             )
             register(descriptor)
-            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True, "tool_calling": True})
 
         gemini_key = settings.GEMINI_API_KEY.strip()
         gemini_model = settings.GEMINI_MODEL.strip()
@@ -146,9 +151,142 @@ class ModelManager:
                 model=gemini_model,
                 display_name=f"{gemini_model} (Gemini)",
                 local=False,
+                runtime="gemini-api",
             )
             register(descriptor)
-            model_catalog.register_model_capabilities(descriptor.key, {"reasoning": True, "coding": True, "vision": True})
+
+    def refresh_inventory(self) -> dict:
+        """Refresh provider discovery without changing the active route."""
+        self._discover_inventory()
+        from app.llm.model_catalog import model_catalog
+
+        now = time.time()
+        discovered: list[str] = []
+        unavailable: dict[str, str] = {}
+        provider_discovered: dict[str, set[str]] = {"ollama": set(), "groq": set(), "gemini": set()}
+
+        # Ollama exposes actual local model tags and per-model metadata.
+        try:
+            with urllib.request.urlopen(
+                f"{settings.OLLAMA_BASE_URL.rstrip('/')}/api/tags", timeout=3
+            ) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            for item in payload.get("models") or []:
+                name = str(item.get("name", "")).strip()
+                if not name:
+                    continue
+                key = f"ollama:{name}"
+                details = item.get("details") or {}
+                advertised_capabilities = item.get("capabilities") or []
+                existing = self.state.get(key)
+                descriptor = existing or ModelDescriptor(
+                    provider="ollama", model=name, display_name=f"{name} (local)",
+                    local=True, runtime="ollama",
+                )
+                descriptor = replace(
+                    descriptor, configured=(existing.configured if existing else False),
+                    installed=True, reachable=True, authenticated=True,
+                    runtime="ollama",
+                    context_capacity=details.get("context_length") or item.get("context_length"),
+                    modalities=tuple(
+                        modality for modality, advertised in (
+                            ("text", "completion"),
+                            ("vision", "vision"),
+                            ("embedding", "embedding"),
+                        ) if advertised in advertised_capabilities
+                    ),
+                    hardware_requirements={"parameter_size": details.get("parameter_size"), "quantization": details.get("quantization_level"), "family": details.get("family")},
+                )
+                self.state.register(descriptor)
+                model_catalog.register(descriptor)
+                if "tools" in advertised_capabilities:
+                    model_catalog.register_model_capabilities(
+                        key, {"advertised": {"tool_calling": True}}
+                    )
+                discovered.append(key)
+                provider_discovered["ollama"].add(key)
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            unavailable["ollama"] = type(exc).__name__
+
+        # Refresh details only for configured cloud models. Listing models is
+        # authenticated metadata access; it performs no inference or billing.
+        for provider, key, url, headers in (
+            ("groq", settings.ONLINE_API_KEY, (settings.ONLINE_API_BASE_URL.rstrip("/") + "/models") if settings.ONLINE_API_BASE_URL.strip() else "", {"Authorization": f"Bearer {settings.ONLINE_API_KEY}"}),
+            ("gemini", settings.GEMINI_API_KEY, "https://generativelanguage.googleapis.com/v1beta/models", {"x-goog-api-key": settings.GEMINI_API_KEY}),
+        ):
+            if not key.strip() or not url:
+                continue
+            try:
+                request = urllib.request.Request(url, headers=headers, method="GET")
+                timeout = settings.ONLINE_TIMEOUT_SECONDS if provider == "groq" else settings.GEMINI_TIMEOUT_SECONDS
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    payload = json.loads(response.read().decode("utf-8"))
+                rows = payload.get("data", []) if provider == "groq" else payload.get("models", [])
+                for item in rows:
+                    name = str(item.get("id", "") if provider == "groq" else item.get("name", "").removeprefix("models/")).strip()
+                    if not name:
+                        continue
+                    key_name = f"{provider}:{name}"
+                    existing = self.state.get(key_name)
+                    configured = existing.configured if existing else False
+                    descriptor = ModelDescriptor(
+                        provider=provider, model=name, display_name=f"{name} ({provider})",
+                        local=False, configured=configured, authenticated=True,
+                        reachable=True, runtime="openai-compatible" if provider == "groq" else "gemini-api",
+                        context_capacity=item.get("context_length") or item.get("inputTokenLimit"),
+                        modalities=tuple(item.get("modalities", ())),
+                    )
+                    self.state.register(descriptor)
+                    model_catalog.register(descriptor)
+                    discovered.append(key_name)
+                    provider_discovered[provider].add(key_name)
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                unavailable[provider] = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+
+        for provider, keys in provider_discovered.items():
+            if provider not in unavailable:
+                self.state.remove_discovered(provider, keys)
+
+        self.state.discovered_at = now
+        return {"refreshed_at": now, "discovered": discovered, "unavailable": unavailable}
+
+    def verify_capability(self, descriptor: ModelDescriptor, capability: str) -> bool:
+        """Exercise one low-risk capability using the model's configured adapter."""
+        from app.llm.model_catalog import model_catalog
+
+        supported = False
+        try:
+            if capability == "tool_calling" and descriptor.provider == "ollama":
+                body = {"model": descriptor.model, "stream": False, "messages": [{"role": "user", "content": "Call the function registry_probe with {\"ok\":true}."}], "tools": [{"type": "function", "function": {"name": "registry_probe", "description": "A harmless capability check", "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}}], "options": {"num_predict": 32}}
+                request = urllib.request.Request(settings.OLLAMA_BASE_URL.rstrip("/") + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    result = json.loads(response.read().decode())
+                calls = result.get("message", {}).get("tool_calls") or []
+                supported = any((call.get("function") or {}).get("name") == "registry_probe" for call in calls)
+            elif capability == "tool_calling" and descriptor.provider in {"groq", "gemini"}:
+                from llm.online_client import OnlineLLMClient
+                client = OnlineLLMClient()
+                messages = [{"role": "user", "content": "Call registry_probe with ok true."}]
+                tools = [{"type": "function", "function": {"name": "registry_probe", "description": "A harmless capability check", "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}}]
+                if descriptor.provider == "groq":
+                    _, calls = client._groq_request(messages, tools)
+                else:
+                    _, calls = client._gemini_request(messages, tools, stream=False)
+                supported = any((call.get("function") or {}).get("name") == "registry_probe" for call in calls)
+            elif capability == "structured_output":
+                # No production adapter currently requests constrained JSON;
+                # therefore this cannot be verified without changing inference behavior.
+                supported = False
+        except Exception as exc:
+            logger.info("Capability probe failed for %s/%s: %s", descriptor.key, capability, type(exc).__name__)
+            supported = False
+        model_catalog.record_verification(descriptor.key, capability, supported)
+        return supported
+
+    def verify_advertised_capabilities(self, descriptor: ModelDescriptor) -> dict[str, bool]:
+        from app.llm.model_catalog import model_catalog
+        advertised = model_catalog.get_capabilities(descriptor.key).advertised
+        return {name: self.verify_capability(descriptor, name) for name, enabled in advertised.items() if enabled and name in {"tool_calling", "structured_output"}}
 
     def _select_default(self) -> None:
         """Pick the startup model without ever falling back silently.
@@ -524,7 +662,9 @@ class ModelManager:
             ok = self.is_available(descriptor, fresh=False)
             where = "local" if descriptor.local else "cloud"
             capabilities = model_catalog.get_capabilities(descriptor.key)
-            cap_str = f", capabilities: {', '.join(capabilities.keys())}" if capabilities else ""
+            cap_str = ""
+            if capabilities.advertised or capabilities.verified:
+                cap_str = f", capability evidence: {capabilities.snapshot()}"
             listed.append(
                 f"{descriptor.model} ({descriptor.provider}, {where}, "
                 f"{'available' if ok else 'unavailable'}{cap_str})"
@@ -537,8 +677,11 @@ class ModelManager:
 
     def describe_runtime(self) -> dict:
         """Structured runtime view from the authoritative state manager."""
-
-        return self.state.describe()
+        snapshot = self.state.describe()
+        from app.llm.model_catalog import model_catalog
+        for item in snapshot.get("models", []):
+            item["capabilities"] = model_catalog.snapshot(item["key"])
+        return snapshot
 
 
 manager = None  # populated by initialize()

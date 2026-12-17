@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346596.924598,
+    "objective": "Tool execution: normal",
+    "tool_calls": [
+        "normal"
+    ],
+    "results": [
+        "succeeded"
+    ],
+    "success": true,
+    "metadata": {
+        "call_id": "1b48da78-b8d1-410b-a5bc-0c3aaca1b0bf",
+        "provider": "confirmation",
+        "status": "succeeded",
+        "error_code": null,
+        "duration_ms": 0.018
+    }
+}

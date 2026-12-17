@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346988.22809,
+    "objective": "Tool execution: normal",
+    "tool_calls": [
+        "normal"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "a7ce6afb-ae2f-4556-91bb-7eeb1daad2c0",
+        "provider": "internal",
+        "status": "denied",
+        "error_code": "authorization_queue_failed",
+        "duration_ms": 0.024
+    }
+}

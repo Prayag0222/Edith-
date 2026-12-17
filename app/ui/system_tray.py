@@ -138,6 +138,19 @@ class EdithSystemTray:
         except Exception:
             logger.exception("Could not update EDITH tray status")
 
+    def notify(self, title: str, message: str) -> bool:
+        """Show a bounded tray notification when the platform supports it."""
+        if not self._started:
+            return False
+        try:
+            if not self._icon.HAS_NOTIFICATION:
+                return False
+            self._icon.notify(str(message)[:240], str(title)[:64])
+            return True
+        except Exception:
+            logger.exception("Could not display proactive suggestion")
+            return False
+
     def _invoke(self, action: Callable[[], None], description: str) -> None:
         try:
             action()

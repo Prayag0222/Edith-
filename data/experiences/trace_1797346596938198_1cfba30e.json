@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346596.9381983,
+    "objective": "Tool execution: normal",
+    "tool_calls": [
+        "normal"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "0bc19858-b2d7-407a-8895-cf731ac148b6",
+        "provider": "internal",
+        "status": "denied",
+        "error_code": "unclassified_risk",
+        "duration_ms": 0.012
+    }
+}

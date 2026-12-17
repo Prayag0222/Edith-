@@ -132,6 +132,45 @@ class ExperienceEngineTests(unittest.TestCase):
         self.assertIsNone(trace["task_summary"])
         self.assertIsNone(trace["result_summary"])
 
+    def test_assistant_records_verified_ia08_outcome_with_correlation(self):
+        class Understanding:
+            def understand(self, *_args):
+                from app.environment.request_understanding import RequestUnderstanding
+                return RequestUnderstanding("open test", "open test", steps=("open",))
+
+        class Engine:
+            def handle_confirmation(self, _text):
+                return None
+
+            def run(self, _goal, *, task, **_kwargs):
+                return {
+                    "status": "completed", "task_id": task.task_id,
+                    "task_outcome": "succeeded",
+                    "outcome_evidence": {"source": "independent_step_verification", "verified": True},
+                    "tool_names": ["inspect"], "recovery_attempts": 0,
+                    "execution_evidence": [{"step_id": "s1", "tool_name": "inspect",
+                        "status": "succeeded", "attempts": 1, "duration_ms": 3.0,
+                        "verification_source": "read_only_tool_result",
+                        "permission_decision": "allowed"}],
+                }
+
+        memory = _Memory()
+        manager = _Manager()
+        worker = BackgroundMemoryWorker(memory, manager)
+        conversation = ConversationService(memory, worker)
+        assistant = VesperAssistant(request_understanding_service=Understanding(), execution_engine=Engine())
+        try:
+            assistant.respond(conversation, _LLM(), manager, "open test")
+            worker.wait_until_idle()
+            trace = ExperienceStore().list_for_session(conversation.session_id)[0]
+        finally:
+            worker.close()
+        self.assertEqual(trace["task_outcome"], "succeeded")
+        self.assertEqual(trace["tool_names"], ["inspect"])
+        self.assertEqual(trace["execution_evidence"][0]["verification_source"], "read_only_tool_result")
+        self.assertEqual(trace["outcome_evidence"]["verified"], True)
+        self.assertIsNotNone(trace["task_id"])
+
     def test_failed_response_keeps_task_outcome_unknown(self):
         memory = _Memory()
         manager = _Manager()
@@ -328,6 +367,23 @@ class ExperienceEngineTests(unittest.TestCase):
         self.assertEqual(learning.list_candidates("candidate"), [])
         with self.assertRaisesRegex(ValueError, "already reviewed"):
             learning.review(candidate["id"], "accepted")
+
+    def test_repeated_verified_failures_create_reviewable_failure_pattern(self):
+        store = ExperienceStore()
+        learning = LearningEngine()
+        common = {
+            "user_message_id": None, "assistant_message_id": None,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "ended_at": datetime.now(timezone.utc).isoformat(), "duration_ms": 1,
+            "response_status": "failed", "tool_names": ["inspect"],
+            "task_outcome": "failed",
+            "outcome_evidence": {"source": "independent_check", "verified": True},
+        }
+        failures = [store.record(**common, session_id=f"failed-{index}") for index in range(2)]
+        candidate, = learning.analyze()
+        self.assertEqual(candidate["candidate_type"], "repeated_failure_pattern")
+        self.assertEqual(candidate["confidence"], 1.0)
+        self.assertEqual(candidate["supporting_trace_ids"], failures)
 
     def test_reanalysis_preserves_reviewed_candidate_status(self):
         store = ExperienceStore()

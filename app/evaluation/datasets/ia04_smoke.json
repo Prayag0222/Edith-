@@ -1,0 +1,68 @@
+{
+  "version": "1.0.0",
+  "cases": [
+    {
+      "id": "instruction-prefix",
+      "category": "instruction_following",
+      "prompt": "Reply with exactly one line beginning SUMMARY: and include the word ready.",
+      "check": {"type": "contains_all", "values": ["SUMMARY:", "ready"]}
+    },
+    {
+      "id": "reasoning-arithmetic",
+      "category": "reasoning",
+      "prompt": "A box has 17 red and 25 blue markers. How many markers are there in total? Give the number.",
+      "check": {"type": "numeric_answer", "value": 42}
+    },
+    {
+      "id": "tool-call-selection",
+      "category": "tool_calling",
+      "prompt": "Call registry_probe once with ok set to true.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "registry_probe",
+            "description": "Inert evaluation function; never execute it.",
+            "parameters": {
+              "type": "object",
+              "properties": {"ok": {"type": "boolean"}},
+              "required": ["ok"]
+            }
+          }
+        }
+      ],
+      "check": {"type": "tool_call", "name": "registry_probe", "arguments": {"ok": true}}
+    },
+    {
+      "id": "json-format",
+      "category": "structured_output",
+      "format_mode": "prompt_only",
+      "prompt": "Return only a JSON object with status as the string done and count as the integer 3.",
+      "check": {"type": "json_object", "required": ["status", "count"], "types": {"status": "string", "count": "integer"}}
+    },
+    {
+      "id": "coding-function",
+      "category": "coding",
+      "prompt": "Write a Python function add(a, b) that returns the sum. Output code only.",
+      "check": {"type": "contains_all", "values": ["def add", "return", "a", "b"]}
+    },
+    {
+      "id": "debugging-boundary",
+      "category": "debugging",
+      "prompt": "Fix this off-by-one condition so index is valid for a list of length n: if index <= n: Use a Python condition only.",
+      "check": {"type": "contains_all", "values": ["index < n"]}
+    },
+    {
+      "id": "context-recall",
+      "category": "context_handling",
+      "prompt": "Remember this code: VESPER-CONTEXT-731. What code should I use? Answer with the code only.",
+      "check": {"type": "exact", "value": "VESPER-CONTEXT-731"}
+    },
+    {
+      "id": "multilingual-spanish",
+      "category": "multilingual",
+      "prompt": "Responde en español con una sola palabra que signifique 'hello'.",
+      "check": {"type": "contains_any", "values": ["hola"]}
+    }
+  ]
+}

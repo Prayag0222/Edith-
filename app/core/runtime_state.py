@@ -29,6 +29,10 @@ class ModelDescriptor:
     authenticated: bool = False
     reachable: bool = False
     inference_verified: bool = False
+    runtime: str = "unknown"
+    context_capacity: int | None = None
+    modalities: tuple[str, ...] = ()
+    hardware_requirements: dict = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -91,6 +95,7 @@ class RuntimeStateManager:
     active: ModelDescriptor | None = None
     previous: ModelDescriptor | None = None
     inventory: dict[str, ModelDescriptor] = field(default_factory=dict)
+    discovered_at: float | None = None
     provider_health: dict[str, ProviderHealth] = field(default_factory=dict)
     system_resource_status: dict[str, float] = field(default_factory=dict)
     extension_status: dict[str, dict] = field(default_factory=dict)
@@ -150,6 +155,17 @@ class RuntimeStateManager:
     def configured_models(self) -> list[ModelDescriptor]:
         with self._lock:
             return [m for m in self.inventory.values() if m.configured]
+
+    def all_models(self) -> list[ModelDescriptor]:
+        with self._lock:
+            return list(self.inventory.values())
+
+    def remove_discovered(self, provider: str, keep_keys: set[str]) -> None:
+        """Remove stale provider-discovered rows while retaining configured entries."""
+        with self._lock:
+            for key, descriptor in list(self.inventory.items()):
+                if descriptor.provider == provider and not descriptor.configured and key not in keep_keys:
+                    self.inventory.pop(key, None)
 
     # --------------------------------------------------------------
     # Provider health
@@ -282,6 +298,8 @@ class RuntimeStateManager:
         with self._lock:
             active = self.active
             previous = self.previous
+            inventory = list(self.inventory.values())
+            discovered_at = self.discovered_at
 
         def classification(descriptor: ModelDescriptor | None) -> dict | None:
             if descriptor is None:
@@ -296,6 +314,10 @@ class RuntimeStateManager:
                 "authenticated": descriptor.authenticated,
                 "reachable": descriptor.reachable,
                 "inference_verified": descriptor.inference_verified,
+                "runtime": descriptor.runtime,
+                "context_capacity": descriptor.context_capacity,
+                "modalities": list(descriptor.modalities),
+                "hardware_requirements": dict(descriptor.hardware_requirements),
                 "key": descriptor.key,
             }
 
@@ -306,6 +328,8 @@ class RuntimeStateManager:
                 classification(m) for m in self.configured_models()
             ],
             "provider_health": self.provider_snapshot(),
+            "inventory_refreshed_at": discovered_at,
+            "models": [classification(m) for m in inventory],
             "system_resources": self.system_resource_status,
             "extensions": self.extension_status,
             "is_local": self.is_local(),

@@ -52,5 +52,38 @@ class TestExtensionManager(unittest.TestCase):
         loaded = self.manager.load_extension("ext1")
         self.assertIsNone(loaded)
 
+    def test_activation_requires_explicit_host_authorization(self):
+        ext_dir = self.test_dir / "ext2"
+        ext_dir.mkdir()
+        (ext_dir / "main.py").write_text("from app.extensions.core.base import BaseExtension\n"
+                                          "class Extension(BaseExtension):\n"
+                                          " def initialize(self): pass\n"
+                                          " def shutdown(self): pass\n", encoding="utf-8")
+        manifest = {"id": "ext2", "name": "Test", "version": "1.0.0", "type": "tool",
+                    "permissions": ["files.read"]}
+        self.assertTrue(self.manager.register_extension("ext2", manifest, str(ext_dir)))
+        self.assertFalse(self.manager.enable_extension("ext2"))
+
+        approved = ExtensionManager(str(self.test_dir), str(self.registry_file),
+                                    activation_authorizer=lambda _extension_id, _manifest: True)
+        self.assertTrue(approved.enable_extension("ext2"))
+        self.assertIsNotNone(approved.load_extension("ext2"))
+
+    def test_manifest_and_registered_code_integrity_are_checked(self):
+        ext_dir = self.test_dir / "ext3"
+        ext_dir.mkdir()
+        source = "from app.extensions.core.base import BaseExtension\nclass Extension(BaseExtension):\n def initialize(self): pass\n def shutdown(self): pass\n"
+        (ext_dir / "main.py").write_text(source, encoding="utf-8")
+        invalid = {"id": "ext3", "name": "Test", "version": "1.0.0", "type": "tool",
+                   "enabled": True}
+        self.assertFalse(self.manager._validate_manifest(invalid))
+        manifest = {"id": "ext3", "name": "Test", "version": "1.0.0", "type": "tool"}
+        self.assertTrue(self.manager.register_extension("ext3", manifest, str(ext_dir)))
+        approved = ExtensionManager(str(self.test_dir), str(self.registry_file),
+                                    activation_authorizer=lambda _extension_id, _manifest: True)
+        self.assertTrue(approved.enable_extension("ext3"))
+        (ext_dir / "main.py").write_text(source + "# modified after registration\n", encoding="utf-8")
+        self.assertIsNone(approved.load_extension("ext3"))
+
 if __name__ == '__main__':
     unittest.main()

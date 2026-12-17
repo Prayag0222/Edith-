@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346988.237344,
+    "objective": "Tool execution: set_volume",
+    "tool_calls": [
+        "set_volume"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "7334557d-c967-4cde-bddd-4af235ccb0b8",
+        "provider": "fast_route",
+        "status": "denied",
+        "error_code": "blocked",
+        "duration_ms": 0.004
+    }
+}

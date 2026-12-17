@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346598.0721831,
+    "objective": "Tool execution: power",
+    "tool_calls": [
+        "power"
+    ],
+    "results": [
+        "confirmation_required"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "458b4bd4-eb00-49b1-831f-86ec86633d9a",
+        "provider": "internal",
+        "status": "confirmation_required",
+        "error_code": null,
+        "duration_ms": 0.029
+    }
+}

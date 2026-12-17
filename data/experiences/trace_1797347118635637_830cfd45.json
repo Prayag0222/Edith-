@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797347118.6356373,
+    "objective": "Tool execution: confirm_action",
+    "tool_calls": [
+        "confirm_action"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "a6f02af5-ff4d-4ca1-9c75-ae504fb92e27",
+        "provider": "internal",
+        "status": "denied",
+        "error_code": "unknown_tool",
+        "duration_ms": 0.005
+    }
+}

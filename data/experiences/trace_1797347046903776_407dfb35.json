@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797347046.903776,
+    "objective": "Tool execution: normal",
+    "tool_calls": [
+        "normal"
+    ],
+    "results": [
+        "confirmation_required"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "037b673e-7fb6-4b11-9ceb-84197ac92636",
+        "provider": "internal",
+        "status": "confirmation_required",
+        "error_code": null,
+        "duration_ms": 0.042
+    }
+}

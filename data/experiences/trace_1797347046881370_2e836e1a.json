@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797347046.88137,
+    "objective": "Tool execution: confirm",
+    "tool_calls": [
+        "confirm"
+    ],
+    "results": [
+        "succeeded"
+    ],
+    "success": true,
+    "metadata": {
+        "call_id": "9dec085c-0601-4ca2-9072-deabc3653103",
+        "provider": "confirmation",
+        "status": "succeeded",
+        "error_code": null,
+        "duration_ms": 0.015
+    }
+}

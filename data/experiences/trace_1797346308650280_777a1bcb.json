@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346308.6502807,
+    "objective": "Tool execution: normal",
+    "tool_calls": [
+        "normal"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "8b9f423a-241b-47b3-9dc8-ab8e49414047",
+        "provider": "internal",
+        "status": "denied",
+        "error_code": "registry_error",
+        "duration_ms": 0.006
+    }
+}

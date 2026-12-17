@@ -7,7 +7,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 15
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -44,6 +44,9 @@ _REQUIRED_TABLES = {
     "plan_proposal_dependencies",
     "planning_evidence_links",
     "plan_task_events",
+    "execution_evidence",
+    "proactive_policies",
+    "capability_proposals",
 }
 _REQUIRED_INDEXES = {
     "idx_memory_vectors_message_id",
@@ -69,6 +72,7 @@ _REQUIRED_INDEXES = {
     "idx_plan_proposal_tasks_proposal",
     "idx_planning_evidence_links_targets",
     "idx_plan_task_events_task",
+    "idx_plan_tasks_execution_key",
     "idx_plan_proposals_approval_message",
 }
 
@@ -336,6 +340,14 @@ def _initialize_schema(connection):
                     "('unknown', 'succeeded', 'failed', 'partially_succeeded'))"
                 ),
                 "outcome_evidence": "TEXT",
+                "task_id": "TEXT",
+                "model_provider": "TEXT",
+                "model_name": "TEXT",
+                "agent_name": "TEXT",
+                "strategy_name": "TEXT",
+                "recovery_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "execution_evidence": "TEXT",
+                "resource_metrics": "TEXT",
             }
             for column, definition in experience_migrations.items():
                 if column not in experience_columns:
@@ -363,9 +375,63 @@ def _initialize_schema(connection):
                 ON experience_traces(started_at)
             """)
             connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_experience_traces_task_id
+                ON experience_traces(task_id, id)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS proactive_policies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL CHECK (kind IN ('reminder', 'event_suggestion')),
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    event_type TEXT,
+                    due_at TEXT,
+                    cooldown_seconds INTEGER NOT NULL DEFAULT 3600
+                        CHECK (cooldown_seconds BETWEEN 60 AND 2592000),
+                    quiet_start TEXT,
+                    quiet_end TEXT,
+                    timezone_name TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+                    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+                    consent_message_id INTEGER NOT NULL REFERENCES messages(id)
+                        ON DELETE CASCADE,
+                    last_triggered_at TEXT,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    CHECK ((kind = 'reminder' AND due_at IS NOT NULL AND event_type IS NULL)
+                        OR (kind = 'event_suggestion' AND event_type IS NOT NULL AND due_at IS NULL))
+                )
+            """)
+            proactive_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(proactive_policies)")
+            }
+            for column, definition in {
+                "quiet_start": "TEXT", "quiet_end": "TEXT",
+                "timezone_name": "TEXT NOT NULL DEFAULT 'Asia/Kolkata'",
+            }.items():
+                if column not in proactive_columns:
+                    connection.execute(f"ALTER TABLE proactive_policies ADD COLUMN {column} {definition}")
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_proactive_policies_due
+                ON proactive_policies(enabled, due_at)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS capability_proposals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL CHECK (kind IN ('tool', 'integration', 'extension', 'strategy')),
+                    summary TEXT NOT NULL,
+                    evidence_trace_ids TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'candidate'
+                        CHECK (status IN ('candidate', 'approved', 'rejected')),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at TEXT,
+                    reviewed_by_message_id INTEGER REFERENCES messages(id) ON DELETE SET NULL
+                )
+            """)
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS learning_candidates (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     strategy_key TEXT NOT NULL UNIQUE,
+                    candidate_type TEXT NOT NULL DEFAULT 'successful_strategy',
                     tool_names TEXT NOT NULL,
                     confidence REAL NOT NULL CHECK (
                         confidence >= 0.0 AND confidence <= 1.0
@@ -378,6 +444,14 @@ def _initialize_schema(connection):
                     reviewed_at TEXT
                 )
             """)
+            learning_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(learning_candidates)")
+            }
+            if "candidate_type" not in learning_columns:
+                connection.execute(
+                    "ALTER TABLE learning_candidates ADD COLUMN candidate_type "
+                    "TEXT NOT NULL DEFAULT 'successful_strategy'"
+                )
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS learning_candidate_evidence (
                     candidate_id INTEGER NOT NULL REFERENCES learning_candidates(id)
@@ -568,7 +642,12 @@ def _initialize_schema(connection):
                     goal_memory_id INTEGER REFERENCES structured_memories(id)
                         ON DELETE SET NULL,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    orchestration_task_id TEXT,
+                    execution_status TEXT NOT NULL DEFAULT 'planned',
+                    execution_progress REAL NOT NULL DEFAULT 0,
+                    current_step_key TEXT,
+                    execution_error TEXT
                 )
             """)
             connection.execute("""
@@ -584,7 +663,13 @@ def _initialize_schema(connection):
                     priority INTEGER NOT NULL DEFAULT 0,
                     due_date TEXT,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    execution_step_key TEXT,
+                    execution_state TEXT NOT NULL DEFAULT 'pending',
+                    execution_attempts INTEGER NOT NULL DEFAULT 0,
+                    execution_fingerprint TEXT,
+                    last_tool_call_id TEXT,
+                    execution_tool_name TEXT
                 )
             """)
             connection.execute("""
@@ -746,6 +831,15 @@ def _initialize_schema(connection):
                 )
             """)
             connection.execute("""
+                CREATE TABLE IF NOT EXISTS execution_evidence (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_task_id INTEGER NOT NULL REFERENCES plan_tasks(id) ON DELETE CASCADE,
+                    tool_name TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS plan_task_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     task_id INTEGER NOT NULL REFERENCES plan_tasks(id)
@@ -755,7 +849,8 @@ def _initialize_schema(connection):
                     reason TEXT,
                     evidence_link_id INTEGER REFERENCES planning_evidence_links(id)
                         ON DELETE SET NULL,
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    execution_evidence_id INTEGER REFERENCES execution_evidence(id) ON DELETE SET NULL
                 )
             """)
             plan_columns = {
@@ -771,6 +866,37 @@ def _initialize_schema(connection):
                     connection.execute(
                         f"ALTER TABLE plans ADD COLUMN {column} {definition}"
                     )
+            execution_plan_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(plans)")
+            }
+            for column, definition in {
+                "orchestration_task_id": "TEXT",
+                "execution_status": "TEXT NOT NULL DEFAULT 'planned'",
+                "execution_progress": "REAL NOT NULL DEFAULT 0",
+                "current_step_key": "TEXT",
+                "execution_error": "TEXT",
+            }.items():
+                if column not in execution_plan_columns:
+                    connection.execute(f"ALTER TABLE plans ADD COLUMN {column} {definition}")
+            execution_task_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(plan_tasks)")
+            }
+            for column, definition in {
+                "execution_step_key": "TEXT",
+                "execution_state": "TEXT NOT NULL DEFAULT 'pending'",
+                "execution_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "execution_fingerprint": "TEXT",
+                "last_tool_call_id": "TEXT",
+                "execution_tool_name": "TEXT",
+            }.items():
+                if column not in execution_task_columns:
+                    connection.execute(f"ALTER TABLE plan_tasks ADD COLUMN {column} {definition}")
+            event_columns = {row["name"] for row in connection.execute("PRAGMA table_info(plan_task_events)")}
+            if "execution_evidence_id" not in event_columns:
+                connection.execute(
+                    "ALTER TABLE plan_task_events ADD COLUMN execution_evidence_id INTEGER "
+                    "REFERENCES execution_evidence(id) ON DELETE SET NULL"
+                )
             task_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(plan_tasks)")
             }
@@ -824,6 +950,11 @@ def _initialize_schema(connection):
             connection.execute("""
                 CREATE INDEX IF NOT EXISTS idx_plan_tasks_plan
                 ON plan_tasks(plan_id, status, priority)
+            """)
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_plan_tasks_execution_key
+                ON plan_tasks(plan_id, execution_step_key)
+                WHERE execution_step_key IS NOT NULL
             """)
             connection.execute("""
                 CREATE INDEX IF NOT EXISTS idx_planning_decisions_plan

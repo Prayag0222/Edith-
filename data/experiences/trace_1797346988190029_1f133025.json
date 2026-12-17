@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346988.1900296,
+    "objective": "Tool execution: test_tool",
+    "tool_calls": [
+        "test_tool"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "61aa4b41-f85b-452c-9d3e-c30c9259df06",
+        "provider": "internal",
+        "status": "denied",
+        "error_code": "invalid_arguments",
+        "duration_ms": 0.023
+    }
+}

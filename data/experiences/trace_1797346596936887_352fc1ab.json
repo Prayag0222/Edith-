@@ -1,0 +1,18 @@
+{
+    "timestamp": 1797346596.9368877,
+    "objective": "Tool execution: missing",
+    "tool_calls": [
+        "missing"
+    ],
+    "results": [
+        "denied"
+    ],
+    "success": false,
+    "metadata": {
+        "call_id": "bee38b04-7321-468d-9b19-5a5b20df714e",
+        "provider": "internal",
+        "status": "denied",
+        "error_code": "unknown_tool",
+        "duration_ms": 0.003
+    }
+}

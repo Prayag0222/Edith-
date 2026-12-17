@@ -1,5 +1,138 @@
-from dataclasses import dataclass, field
+"""Provider-independent tool contracts and registry."""
+
+from __future__ import annotations
+
+import copy
+import inspect
+import json
+import math
+import re
+import threading
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional
+
+
+TOOL_DOMAINS = frozenset({
+    "system", "processes", "applications", "filesystem", "terminal",
+    "desktop", "browser", "development", "network", "packages",
+    "integrations", "media", "writing", "general", "test", "permissions",
+    "files", "screen", "mcp",
+})
+MAX_TOOL_PAYLOAD_BYTES = 1_048_576
+MAX_TOOL_TIMEOUT_SECONDS = 300.0
+
+
+def validate_schema(schema: dict, *, root: str = "schema") -> None:
+    """Validate the supported, side-effect-free JSON Schema subset."""
+    supported = {"object", "array", "string", "integer", "number", "boolean"}
+    if not isinstance(schema, dict):
+        raise ValueError(f"{root} must be an object")
+    try:
+        json.dumps(schema, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{root} must be finite JSON data") from exc
+
+    def visit(node, path):
+        if not isinstance(node, dict):
+            raise ValueError(f"{path} must be an object")
+        kind = node.get("type")
+        if kind not in supported:
+            raise ValueError(f"{path} must declare a supported type")
+        enum = node.get("enum")
+        if enum is not None and (not isinstance(enum, list) or not enum):
+            raise ValueError(f"{path}.enum must be a non-empty array")
+        for key in ("minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"):
+            if key in node and (isinstance(node[key], bool) or not isinstance(node[key], (int, float))):
+                raise ValueError(f"{path}.{key} must be numeric")
+            if key in node and not math.isfinite(node[key]):
+                raise ValueError(f"{path}.{key} must be finite")
+        for key in ("minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties"):
+            if key in node and (not isinstance(node[key], int) or node[key] < 0):
+                raise ValueError(f"{path}.{key} must be a non-negative integer")
+        if "minimum" in node and "maximum" in node and node["minimum"] > node["maximum"]:
+            raise ValueError(f"{path} has an inverted numeric range")
+        if kind == "object":
+            props = node.get("properties", {})
+            required = node.get("required", [])
+            if not isinstance(props, dict) or not isinstance(required, list):
+                raise ValueError(f"{path} has invalid object properties/required")
+            if any(not isinstance(name, str) for name in required):
+                raise ValueError(f"{path}.required names must be strings")
+            if any(name not in props for name in required):
+                raise ValueError(f"{path}.required contains an unknown property")
+            if node.get("additionalProperties", True) is False:
+                pass
+            elif node.get("additionalProperties", True) is not True:
+                raise ValueError(f"{path}.additionalProperties must be boolean")
+            for name, child in props.items():
+                visit(child, f"{path}.{name}")
+        if kind == "array" and "items" in node:
+            visit(node["items"], f"{path}.items")
+        if "pattern" in node:
+            if not isinstance(node["pattern"], str):
+                raise ValueError(f"{path}.pattern must be a string")
+            try:
+                re.compile(node["pattern"])
+            except re.error as exc:
+                raise ValueError(f"{path}.pattern is invalid") from exc
+
+    visit(schema, root)
+
+
+def validate_value(schema: dict, value: Any, path: str = "value") -> None:
+    kind = schema.get("type")
+    # bool is a subclass of int in Python but not an integer JSON Schema value.
+    if kind == "object" and not isinstance(value, dict):
+        raise ValueError(f"Argument '{path}' expected object, got {type(value).__name__}")
+    if kind == "array" and not isinstance(value, list):
+        raise ValueError(f"Argument '{path}' expected array, got {type(value).__name__}")
+    if kind == "string" and not isinstance(value, str):
+        raise ValueError(f"Argument '{path}' expected string, got {type(value).__name__}")
+    if kind == "boolean" and not isinstance(value, bool):
+        raise ValueError(f"Argument '{path}' expected boolean, got {type(value).__name__}")
+    if kind == "integer" and (isinstance(value, bool) or not isinstance(value, int)):
+        raise ValueError(f"Argument '{path}' expected integer, got {type(value).__name__}")
+    if kind == "number" and (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)):
+        raise ValueError(f"Argument '{path}' expected finite number, got {type(value).__name__}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"Argument '{path}' must be one of {schema['enum']}")
+    if kind == "string":
+        if len(value) < schema.get("minLength", 0):
+            raise ValueError(f"Argument '{path}' length < {schema['minLength']}")
+        if len(value) > schema.get("maxLength", math.inf):
+            raise ValueError(f"Argument '{path}' length > {schema['maxLength']}")
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            raise ValueError(f"Argument '{path}' does not match its required pattern")
+    if kind in {"integer", "number"}:
+        if value < schema.get("minimum", -math.inf):
+            raise ValueError(f"Argument '{path}' < {schema['minimum']}")
+        if value > schema.get("maximum", math.inf):
+            raise ValueError(f"Argument '{path}' > {schema['maximum']}")
+    if kind == "object":
+        properties = schema.get("properties", {})
+        if any(not isinstance(name, str) for name in value):
+            raise ValueError(f"Argument '{path}' has a non-string property name")
+        missing = [name for name in schema.get("required", []) if name not in value]
+        if missing:
+            raise ValueError(f"Missing required argument: {missing[0]}")
+        for name, child_value in value.items():
+            if name not in properties:
+                if schema.get("additionalProperties", True) is False:
+                    raise ValueError(f"Unknown argument: {name}")
+                continue
+            validate_value(properties[name], child_value, f"{path}.{name}")
+        if len(value) < schema.get("minProperties", 0):
+            raise ValueError(f"Argument '{path}' has too few properties")
+        if len(value) > schema.get("maxProperties", math.inf):
+            raise ValueError(f"Argument '{path}' has too many properties")
+    if kind == "array":
+        if len(value) < schema.get("minItems", 0):
+            raise ValueError(f"Argument '{path}' has too few items")
+        if len(value) > schema.get("maxItems", math.inf):
+            raise ValueError(f"Argument '{path}' has too many items")
+        if "items" in schema:
+            for item in value:
+                validate_value(schema["items"], item, f"{path}[]")
 
 
 @dataclass(frozen=True)
@@ -7,10 +140,29 @@ class ToolSpec:
     name: str
     description: str
     parameters: Dict[str, Any]
-    handler: Callable[..., Dict[str, Any]]
+    handler: Callable[..., Any]
     domain: str = "general"
     risk: Optional[str] = None
     keywords: List[str] = field(default_factory=list)
+    output_schema: Optional[Dict[str, Any]] = field(
+        default_factory=lambda: {"type": "object"}
+    )
+    permissions: tuple[str, ...] = ()
+    version: str = "1.0.0"
+    available: bool = True
+    unavailable_reason: str = ""
+    timeout_seconds: Optional[float] = None
+    max_input_bytes: int = 65536
+    max_output_bytes: int = 65536
+
+    def validate_arguments(self, arguments: Dict[str, Any]) -> None:
+        if not isinstance(arguments, dict):
+            raise ValueError("Tool arguments must be an object")
+        validate_value(self.parameters, arguments, "arguments")
+
+    def validate_output(self, output: Any) -> None:
+        if self.output_schema is not None:
+            validate_value(self.output_schema, output, "output")
 
     def schema(self) -> Dict[str, Any]:
         return {
@@ -18,70 +170,153 @@ class ToolSpec:
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": copy.deepcopy(self.parameters),
             },
+        }
+
+    def descriptor(self) -> dict:
+        return {
+            "name": self.name, "description": self.description,
+            "parameters": copy.deepcopy(self.parameters),
+            "output_schema": copy.deepcopy(self.output_schema),
+            "permissions": list(self.permissions), "risk": self.risk,
+            "version": self.version, "available": self.available,
+            "unavailable_reason": self.unavailable_reason,
+            "domain": self.domain,
+            "timeout_seconds": self.timeout_seconds,
+            "max_input_bytes": self.max_input_bytes,
+            "max_output_bytes": self.max_output_bytes,
         }
 
 
 class ToolRegistry:
     def __init__(self):
         self._tools: Dict[str, ToolSpec] = {}
+        self._lock = threading.RLock()
+
+    def _validate_spec(self, spec: ToolSpec) -> None:
+        if not isinstance(spec, ToolSpec) or not isinstance(spec.name, str) or not spec.name.strip():
+            raise ValueError("A named ToolSpec is required")
+        if len(spec.name) > 128 or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", spec.name):
+            raise ValueError("Tool name is not a valid bounded identifier")
+        if spec.risk not in {"read_only", "normal", "confirm", "blocked"}:
+            raise ValueError("Tool risk must be explicitly classified")
+        if not callable(spec.handler):
+            raise ValueError("A callable execution handler is required")
+        if not isinstance(spec.description, str) or not spec.description.strip():
+            raise ValueError("A tool description is required")
+        if not isinstance(spec.version, str) or not spec.version.strip() or len(spec.version) > 64:
+            raise ValueError("Tool version is required")
+        if spec.domain not in TOOL_DOMAINS:
+            raise ValueError(f"Unknown capability domain: {spec.domain}")
+        if not isinstance(spec.available, bool):
+            raise ValueError("Tool availability must be boolean")
+        if not isinstance(spec.permissions, (tuple, list)) or len(spec.permissions) > 32 or any(
+            not isinstance(value, str) or not value.strip() or len(value) > 128 for value in spec.permissions
+        ):
+            raise ValueError("Tool permissions must be named host-defined scopes")
+        if len(spec.description) > 4096:
+            raise ValueError("Tool description exceeds its size limit")
+        if not isinstance(spec.keywords, (tuple, list)) or len(spec.keywords) > 32 or any(
+            not isinstance(value, str) or len(value) > 128 for value in spec.keywords
+        ):
+            raise ValueError("Tool keywords must be strings")
+        validate_schema(spec.parameters, root="parameters")
+        if spec.parameters.get("type") != "object":
+            raise ValueError("Tool parameters must use an object schema")
+        if spec.output_schema is None:
+            raise ValueError("Tool output schema is required")
+        validate_schema(spec.output_schema, root="output_schema")
+        if spec.timeout_seconds is not None:
+            if isinstance(spec.timeout_seconds, bool) or not isinstance(spec.timeout_seconds, (int, float)) or not math.isfinite(spec.timeout_seconds) or not 0 < spec.timeout_seconds <= MAX_TOOL_TIMEOUT_SECONDS:
+                raise ValueError(f"Configured tool timeout must be finite, positive, and at most {MAX_TOOL_TIMEOUT_SECONDS:g} seconds")
+            parameters = inspect.signature(spec.handler).parameters
+            if not ({"cancellation_event", "cancel_event"} & set(parameters)):
+                raise ValueError("Timed tools must accept a cooperative cancellation event")
+        for key in ("max_input_bytes", "max_output_bytes"):
+            value = getattr(spec, key)
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= MAX_TOOL_PAYLOAD_BYTES:
+                raise ValueError(f"Tool {key} must be between 1 and {MAX_TOOL_PAYLOAD_BYTES} bytes")
 
     def register(self, spec: ToolSpec) -> None:
-        if not isinstance(spec, ToolSpec) or not spec.name:
-            raise ValueError("A named ToolSpec is required")
-        if spec.risk not in {"normal", "confirm", "blocked"}:
-            raise ValueError("Tool risk must be explicitly classified")
-        if spec.name in self._tools:
-            raise ValueError(f"Tool is already registered: {spec.name}")
-        self._tools[spec.name] = spec
+        self._validate_spec(spec)
+        with self._lock:
+            if spec.name in self._tools:
+                raise ValueError(f"Tool is already registered: {spec.name}")
+            self._tools[spec.name] = spec
 
     def add(self, spec: ToolSpec) -> None:
         self.register(spec)
 
+    def unregister(self, name: str) -> bool:
+        with self._lock:
+            return self._tools.pop(name, None) is not None
+
+    def set_available(self, name: str, available: bool, reason: str = "") -> bool:
+        if not isinstance(available, bool):
+            raise ValueError("Tool availability must be boolean")
+        with self._lock:
+            spec = self._tools.get(name)
+            if spec is None:
+                return False
+            self._tools[name] = replace(
+                spec, available=available,
+                unavailable_reason="" if available else str(reason)[:300],
+            )
+            return True
+
     def get(self, name: str) -> Optional[ToolSpec]:
-        return self._tools.get(name)
+        with self._lock:
+            return self._tools.get(name)
 
     def names(self) -> List[str]:
-        return sorted(self._tools)
+        with self._lock:
+            return sorted(self._tools)
 
     def all(self) -> Iterable[ToolSpec]:
-        return tuple(self._tools.values())
+        with self._lock:
+            return tuple(self._tools.values())
 
-    def schemas(self, query: str = "") -> List[Dict[str, Any]]:
+    def descriptors(self) -> list[dict]:
+        with self._lock:
+            return [spec.descriptor() for spec in self._tools.values()]
+
+    def schemas(self, query: str = "", *, limit: Optional[int] = 5) -> List[Dict[str, Any]]:
         query = (query or "").lower()
         domain_words = {
-            "system": ("system", "battery", "cpu", "ram", "volume", "brightness", "process", "shutdown", "restart", "sleep", "lock"),
-            "media": ("music", "song", "track", "play", "pause", "mute", "unmute", "next", "previous"),
+            "system": ("system", "battery", "cpu", "ram", "volume", "brightness", "process", "shutdown", "restart", "sleep", "lock", "environment", "hardware", "installed apps", "runtime", "resource"),
+            "processes": ("process", "task manager", "pid"),
+            "applications": ("application", "app", "launch", "open", "focus"),
+            "filesystem": ("file", "folder", "pdf", "document", "delete", "move", "search"),
             "browser": ("google", "search", "youtube", "website", "browser", "tab", "scroll", "url"),
+            "media": ("music", "song", "track", "play", "pause", "mute", "unmute", "next", "previous"),
             "writing": ("write", "draft", "paragraph", "compose", "insert", "paste", "type"),
-            "files": ("file", "folder", "pdf", "document", "delete", "move", "search"),
-            "screen": ("screen", "capture", "desktop", "window", "ocr", "visible", "monitor"),
-            "mcp": ("mcp", "server", "demo"),
+            "desktop": ("screen", "capture", "desktop", "window", "ocr", "visible", "monitor"),
+            "integrations": ("mcp", "server", "integration"),
             "permissions": ("confirm", "confirmation", "approve", "approved", "yes", "reject", "cancel"),
         }
         domains = {
             domain for domain, words in domain_words.items()
             if any(word in query for word in words)
         }
-        if not domains:
-            domains = {"system", "browser", "media", "writing", "files", "screen"}
-
-        selected = []
-        for spec in self._tools.values():
-            if spec.risk == "blocked":
-                continue
-            if spec.domain in domains:
-                selected.append(spec.schema())
-            elif spec.risk == "blocked":
-                continue
-        if len(selected) <= 5:
-            return selected
-        ranked = []
-        for spec in self._tools.values():
-            if spec.domain not in domains:
-                continue
-            score = sum(1 for word in (spec.keywords or []) if word in query)
-            ranked.append((score, spec))
-        ranked.sort(key=lambda item: item[0], reverse=True)
-        return [spec.schema() for _, spec in ranked[:5]]
+        with self._lock:
+            specs = [spec for spec in self._tools.values() if spec.available and spec.risk != "blocked"]
+            if not query:
+                schemas = [spec.schema() for spec in specs]
+                return schemas if limit is None else schemas[:limit]
+            if not domains:
+                domains = {"system", "browser", "media", "writing", "filesystem", "desktop"}
+            selected = [spec for spec in specs if spec.domain in domains or
+                        any(keyword.lower() in query for keyword in spec.keywords) or
+                        (spec.domain == "files" and "filesystem" in domains) or
+                        (spec.domain == "screen" and "desktop" in domains)]
+            if len(selected) <= 5:
+                schemas = [spec.schema() for spec in selected]
+                return schemas if limit is None else schemas[:limit]
+            ranked = sorted(
+                selected,
+                key=lambda spec: sum(1 for word in spec.keywords if word.lower() in query),
+                reverse=True,
+            )
+            schemas = [spec.schema() for spec in ranked]
+            return schemas if limit is None else schemas[:limit]

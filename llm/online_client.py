@@ -4,8 +4,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 
 from app.core.config import settings
+from app.tools.contracts import ToolResult
+from app.tools.provider_normalization import normalize_tool_call
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +289,7 @@ class OnlineLLMClient:
         self,
         messages: list[dict],
         tools: list[dict] | None = None,
+        tool_orchestrator=None,
         tool_executor=None,
         *,
         task: str = "response",
@@ -298,6 +302,11 @@ class OnlineLLMClient:
         explicit model switch expresses "use this provider and nothing else":
         no ordering, no fallback to the other online provider, and no Ollama.
         """
+        if tool_executor is not None:
+            raise ValueError("Custom tool callbacks are disabled; provide the central orchestrator")
+        from app.tools.orchestrator import ToolOrchestrator
+        if tool_orchestrator is not None and not isinstance(tool_orchestrator, ToolOrchestrator):
+            raise TypeError("Tool calls require a ToolOrchestrator")
 
         prompt_length = sum(
             len(str(message.get("content", "")))
@@ -377,25 +386,21 @@ class OnlineLLMClient:
                             request_state["llm_output_started"] = True
                         yield text
                         return
-                    if tool_executor is None:
-                        raise RuntimeError("Tool calls were returned without an executor")
-
+                    if tool_orchestrator is None:
+                        raise RuntimeError("Tool calls were returned without an authorized executor")
                     response_messages.append({
                         "role": "assistant",
                         "content": text,
                         "tool_calls": calls,
                     })
-                    for call in calls:
-                        function = call.get("function") or {}
-                        name = function.get("name", "")
-                        arguments = function.get("arguments", {})
-                        if isinstance(arguments, str):
-                            try:
-                                arguments = json.loads(arguments)
-                            except json.JSONDecodeError:
-                                arguments = {}
-                        if not isinstance(arguments, dict):
-                            arguments = {}
+                    for index, call in enumerate(calls):
+                        tool_call = normalize_tool_call(call, provider, index=index)
+                        tool_call = replace(
+                            tool_call, metadata={**tool_call.metadata, "round": round_number}
+                        )
+                        name = tool_call.tool_name
+                        arguments = tool_call.arguments
+
                         key = self._tool_key(name, arguments)
                         if key not in executed_calls:
                             browser_tools = {
@@ -410,15 +415,25 @@ class OnlineLLMClient:
                                     for item in calls
                                 )
                             )
-                            executed_calls[key] = (
-                                '{"ok":true,"result":"Skipped redundant Chrome launch"}'
+                            # Call executor with ToolCall object, expect ToolResult
+                            result_data = (
+                                ToolResult(tool_call.call_id, name, True,
+                                           "Skipped redundant Chrome launch", status="succeeded")
                                 if redundant_chrome
-                                else tool_executor(name, arguments)
+                                else tool_orchestrator.dispatch(tool_call)
                             )
+                            executed_calls[key] = json.dumps({
+                                "ok": result_data.success,
+                                "status": result_data.status,
+                                "result": result_data.output,
+                                "error": result_data.error,
+                                "error_code": result_data.error_code,
+                            }, ensure_ascii=False)
+
                         response_messages.append({
                             "role": "tool",
-                            "tool_call_id": call.get("id", ""),
-                            "name": name,
+                            "tool_call_id": tool_call.call_id,
+                            "name": tool_call.tool_name,
                             "content": executed_calls[key],
                         })
                     if round_number == 2:
