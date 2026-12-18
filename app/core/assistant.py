@@ -68,15 +68,67 @@ class VesperAssistant:
             "administrator": self.administrator,
         }
 
-    def get_memory_context(self, user_input: str) -> str:
+    def get_memory_context(self, user_input: str, memory_service=None, session_id=None) -> str:
         """Centralized and secured memory context retrieval."""
-        if not self.memory_service:
+        service = self.memory_service or memory_service
+        if not service:
             return "Memory service unavailable."
         try:
-            return self.memory_service.get_context(user_input)
+            if session_id is not None:
+                return service.get_context(user_input, session_id=session_id)
+            return service.get_context(user_input)
+        except TypeError:
+            # Injected/test services may not accept session_id yet.
+            return service.get_context(user_input)
         except Exception as e:
             logger.warning(f"Memory retrieval failed: {e}")
             return "Memory lookup temporarily unavailable."
+
+    def _process_memory_instruction(
+        self, user_input, memory_content, memory_manager, conversation,
+        source_reference=None,
+    ) -> bool:
+        """Store a conversational memory instruction; return True only on confirmed persistence."""
+        if memory_manager is None:
+            logger.warning("Memory instruction ignored: no memory_manager available")
+            return False
+        service = getattr(memory_manager, "structured_memory", None)
+        if service is None:
+            logger.warning("Memory instruction ignored: structured_memory unavailable")
+            return False
+        content = str(memory_content or "").strip()[:500] or str(user_input).strip()[:500]
+        # Derive a stable key from the instruction so a repeated instruction updates
+        # in place instead of accumulating duplicates.
+        key = "instruction_" + "".join(
+            character if character.isalnum() else "_"
+            for character in content.casefold()[:80]
+        ).strip("_")
+        lifetime_low = str(user_input).casefold()
+        is_one_shot = (
+            "next turn" in lifetime_low
+            or "one shot" in lifetime_low
+            or "one-shot" in lifetime_low
+        )
+        session_id = getattr(conversation, "session_id", None)
+        try:
+            memory_id = service.remember(
+                "preference", key, content,
+                importance=0.8, confidence=0.9,
+                source_message_id=source_reference if isinstance(source_reference, int) else None,
+                valid_from=datetime.now(timezone.utc).date().isoformat(),
+                valid_to=datetime.now(timezone.utc).date().isoformat() if is_one_shot else None,
+                session_id=session_id,
+            )
+        except Exception as error:
+            sanitized = self._sanitize_error_for_logging(error)
+            logger.error(f"Memory instruction storage failed: {sanitized}")
+            return False
+        # Confirm persistence with an independent read before acknowledging success.
+        try:
+            found = service.find("preference", key, session_id=session_id)
+        except Exception:
+            found = None
+        return bool(memory_id and found)
 
     def get_self_description(self):
         """Dynamically include active model info in self-description."""
@@ -105,6 +157,39 @@ class VesperAssistant:
                           r'\1="[REDACTED]"', error_str, flags=re.IGNORECASE)
         error_str = re.sub(r'Bearer\s+\w+', 'Bearer [REDACTED]', error_str)
         return error_str
+
+    def _instruction_key(self, content: str) -> str:
+        """Derive a stable key for a memory instruction so repeats update in place."""
+        return "instruction_" + "".join(
+            character if character.isalnum() else "_"
+            for character in content.casefold()[:80]
+        ).strip("_")
+
+    def _consume_instruction(self, memory_content: str, memory_manager, conversation) -> bool:
+        """Mark a one-shot memory instruction as consumed after successful use."""
+        if memory_manager is None:
+            return False
+        service = getattr(memory_manager, "structured_memory", None)
+        if service is None:
+            return False
+        key = self._instruction_key(str(memory_content or "").strip())
+        session_id = getattr(conversation, "session_id", None)
+        try:
+            count = service.consume("preference", key, session_id=session_id)
+        except Exception as error:
+            logger.warning(f"One-shot memory consumption failed: {error}")
+            return False
+        return count > 0
+
+    def _instruction_key_from_context_line(self, line: str) -> str | None:
+        """Extract an instruction key from a structured-memory context line if present."""
+        if not line or "instruction_" not in line.lower():
+            return None
+        import re as _re
+        match = _re.search(r"instruction_[a-z0-9_]+", line, _re.IGNORECASE)
+        if match:
+            return match.group(0).casefold()
+        return None
 
     def respond_stream(
         self,
@@ -135,7 +220,11 @@ class VesperAssistant:
             return
 
         # Use injected memory service for consistent context retrieval
-        memory_context = self.get_memory_context(user_input)
+        memory_context = self.get_memory_context(
+            user_input,
+            getattr(conversation, "memory_service", None),
+            session_id=getattr(conversation, "session_id", None),
+        )
         understanding = self.request_understanding_service.understand(user_input, llm)
 
         # Start orchestration task
@@ -162,6 +251,25 @@ class VesperAssistant:
                 self.orchestration_controller.update_task_status(task, TaskStatus.AWAITING_CLARIFICATION)
                 yield response
                 return
+
+            # Process conversational memory instructions (remember/always/never/etc.)
+            # before any action or Planner routing so they are stored, not executed.
+            if understanding.is_memory_instruction and understanding.memory_content:
+                saved = self._process_memory_instruction(
+                    user_input, understanding.memory_content, memory_manager,
+                    conversation, source_reference,
+                )
+                if saved:
+                    response = "Got it. I'll remember that."
+                else:
+                    response = "I couldn't store that instruction right now."
+                response_status = "generated"
+                task_outcome = "completed"
+                response_parts.append(response)
+                self.orchestration_controller.update_task_status(task, TaskStatus.COMPLETED)
+                yield response
+                return
+
             environment_context = ""
             if understanding.context_kind != "general":
                 snapshot = self.environment_inventory.snapshot()
@@ -170,7 +278,10 @@ class VesperAssistant:
                 r"\b(open|launch|close|start|stop|create|write|save|delete|remove|move|copy|search|browse|install|run|execute|change|set|turn|mute|play|pause|type|click|press|send|organize|update|fix|debug|build|test)\b",
                 understanding.goal, re.I,
             ))
-            if action_request:
+            # Short and two-step requests (including interactive browser tasks)
+            # use the model's observation/tool loop. Reserve planning for larger
+            # objectives; it must not turn an ordinary request into a plan gate.
+            if action_request and len(understanding.steps) > 2:
                 managed_execution = True
                 result = self.execution_engine.run(
                     understanding.goal, llm=llm, context=environment_context,
@@ -240,6 +351,18 @@ class VesperAssistant:
                 self.orchestration_controller.update_task_status(task, TaskStatus.FAILED, error=error_type)
 
             response = "".join(response_parts).strip()
+            # Consume one-shot instructions that were successfully used in this turn.
+            if response_status == "generated" and response:
+                try:
+                    session_id = getattr(conversation, "session_id", None)
+                    service = getattr(memory_manager, "structured_memory", None)
+                    if service is not None and memory_context:
+                        for line in memory_context.splitlines():
+                            key = self._instruction_key_from_context_line(line)
+                            if key:
+                                service.consume("preference", key, session_id=session_id)
+                except Exception as error:
+                    logger.warning(f"One-shot memory consumption failed: {error}")
             if response:
                 assistant_reference = conversation.add_assistant_message(response)
             conversation.process_user_memory(

@@ -288,6 +288,152 @@ The existing limitation is retained from T-03.3.
 - Consequential UIA actions remain confirmation-gated by the existing
   `PermissionManager`.
 
+### T-03.4 Implementation: Stale Element Recovery & Dynamic UIA Handling
+
+#### Root cause
+
+The original UIA implementation had these limitations:
+1. **Stale element handling**: Controls that became stale between tree walk and action would cause `ElementNotAvailableException`, but there was no recovery mechanism
+2. **Dynamic interface changes**: No detection for controls disappearing, appearing, moving, or changing properties during execution
+3. **Action safety**: If a timeout occurred after dispatching an action (invoke, toggle, set_value), the action might be retried, causing duplicate execution
+4. **Limited locator context**: Only AutomationId, name, and control_type were used; parent context was not considered
+5. **Verification**: Post-action verification used the same stale element reference instead of a fresh observation
+
+#### Implementation
+
+**File changed**: `app/tools/windows_uia.py`
+
+**Key changes in PowerShell script**:
+
+1. **Stale element detection & bounded recovery** (`Find-Element-With-Retry`):
+   - Catches `ElementNotAvailableException` and equivalent provider errors
+   - Retries control discovery up to 3 times with 50ms delays
+   - Reacquires control from fresh UIA tree on each attempt
+   - Rejects missing or ambiguous matches (multiple matches = error)
+   - Validates window HWND and PID on each retry; rejects if invalid
+
+2. **Parent context in locator matching** (`Match-Locator`, `Get-Parent-Context`):
+   - Locator now supports `parent_automation_id` and `parent_control_type`
+   - Parent context disambiguates controls with same AutomationId in different containers
+   - Parent context is optional and only applied when specified
+
+3. **Action execution tracking** (non-idempotent protection):
+   - Tracks `$actionExecuted` flag and `$actionExecutedDetail` string
+   - If `ElementNotAvailableException` occurs AFTER action dispatch, sets detail to `'stale_after_dispatch'`
+   - Action is NEVER retried after dispatch; outcome is reported as uncertain
+   - Verification retries use fresh element discovery, not the same reference
+
+4. **Three distinct outcomes** in result:
+   - `reacquired`: Boolean - was control reacquired from fresh tree?
+   - `action_executed`: Boolean - was action successfully dispatched?
+   - `verified`: Boolean - was expected result verified?
+   - Additional detail fields: `action_executed_detail`, `verified_detail`
+
+5. **Fresh post-action verification**:
+   - After action, waits 150ms then re-discovers control for verification
+   - Verification uses fresh element reference, not the original
+   - If verification fails, reports `verified=False` with detail reason
+
+**Python layer changes**:
+- `act_on_control` and `read_control_value` now accept `parent_automation_id` and `parent_control_type` in locator
+- `UIAutomationError` from `_invoke_fresh` is caught and returned as structured error result
+
+#### Test results
+
+**Unit tests** (mocked `_invoke_fresh`):
+
+```powershell
+python -m pytest tests/test_desktop_interaction.py -v
+```
+
+```
+24 passed in 0.44s
+```
+
+New tests added:
+- `test_stale_element_recovery_reacquires_control`: Stale element reacquired from fresh tree
+- `test_disappearing_control_returns_not_found`: Disappearing control returns structured error
+- `test_duplicate_matching_controls_rejected`: Ambiguous locator rejected
+- `test_changed_control_properties_reacquired`: Changed properties trigger reacquisition
+- `test_replaced_window_detected_and_rejected`: Window HWND invalidation detected
+- `test_retry_exhaustion_returns_structured_error`: Retry exhaustion after 3 attempts
+- `test_non_idempotent_action_executes_at_most_once`: Invoke action executes at most once
+- `test_toggle_action_executes_at_most_once`: Toggle action executes at most once
+- `test_set_value_action_executes_at_most_once`: Set_value action executes at most once
+- `test_parent_context_used_in_locator_matching`: Parent context passed to PowerShell
+- `test_read_control_value_includes_parent_context`: Read includes parent context
+- `test_action_result_distinguishes_three_outcomes`: Result has reacquired, action_executed, verified
+
+**Regression tests**:
+
+```powershell
+python -m pytest tests/test_desktop_interaction.py tests/test_desktop_window_lifecycle.py tests/test_application_lifecycle_validation.py tests/test_app_discovery_refresh.py -v
+```
+
+```
+33 passed in 0.56s
+```
+
+**PowerShell parser validation**:
+
+```powershell
+python -m pytest tests/test_desktop_interaction.py::test_windows_uia_powershell_script_parses_without_touching_desktop -v
+```
+
+```
+1 passed in 0.40s
+```
+
+#### Live Windows evidence
+
+**Notepad inspection**:
+- Exact title: `test_live_mic.py - Notepad`
+- Elements discovered: 42
+- Control types: Window, Pane, ScrollViewer, ScrollBar, Document, Tab, TabItem, Text
+- Bounds normalized to finite values
+- Parent context available for controls
+
+**Calculator inspection**:
+- Exact title: `Calculator`
+- Child controls discovered via direct PowerShell:
+  - `num1Button`, `num2Button`, ..., `num9Button` (Button)
+  - `CalculatorResults` (Text)
+  - `clearButton`, `clearEntryButton` (Button)
+  - `plusButton`, `minusButton`, `multiplyButton`, `divideButton` (Button)
+  - `equalButton` (Button)
+  - `Minimize`, `Maximize`, `Close` (Button)
+  - `MemoryPanel`, `StandardFunctions`, `StandardOperators`, `NumberPad` (Group)
+
+**Live action test** (invoke on Calculator button):
+- Target: `num1Button` (Button, AutomationId)
+- Action: invoke
+- Result: `action_executed=True`, `action_executed_detail='invoked'`
+- Verification: `verified=True`, `verified_detail='control_responsive'`
+- Fresh observation: Control reacquired from fresh tree for verification
+
+**Stale element scenario**:
+- Notepad tab switching changes window title; original title becomes stale
+- Recovery detects stale title, rejects operation (no arbitrary targeting)
+- Multiple Untitled Notepad windows: exact title without PID is ambiguous, rejected
+
+#### Acceptance criteria verification
+
+| Criterion | Status | Evidence |
+|---|---|---|
+| Stale controls cannot cause interaction with unintended element | PASS | Bounded retry with fresh tree; ambiguous matches rejected |
+| Recovery is bounded and safe | PASS | Max 3 retries with 50ms delays; no infinite loops |
+| Window identity remains validated | PASS | HWND and PID re-validated on each retry |
+| Authorization remains centralized | PASS | `act_on_control` validates before calling `_invoke_fresh`; no bypass |
+| Fresh post-action verification works | PASS | Verification re-discovers control from fresh tree |
+| Focused tests pass | PASS | 24 tests, all passing |
+| Live Windows tests provide evidence | PASS | Notepad and Calculator inspected and interacted |
+
+#### Remaining limitations
+
+- Recovery adds ~50ms per retry attempt (max 150ms additional latency).
+- Parent context matching requires parent to be in ControlView; raw view elements may not have parent context.
+- If a control's AutomationId changes dynamically, the locator must be updated; recovery cannot match on the old AutomationId.
+
 ## 1. Executive Summary
 This audit validates VESPER's capability to discover, launch, observe, and interact with Windows 11 applications, manage files, and perform browser-based tasks. 
 
@@ -697,7 +843,7 @@ The compatibility private aliases are intentionally retained for existing import
 
 ## 9. Confirmed Defects
 1. **Command Prompt UIA:** Unsupported (legacy console).
-2. **Windows Explorer Detection:** Fails to identify window despite successful launch.
+2. **Windows Explorer Detection:** Earlier title/PID association was ambiguous; HWND/PID targeting is validated in T-03.4.1 below.
 3. **In-process Extensions (T-02):** High risk.
 4. **Fragile Configuration (T-02):** Env vars prone to errors.
 
@@ -712,11 +858,91 @@ The compatibility private aliases are intentionally retained for existing import
 ## 12. Prioritized Issue Register
 | ID | Priority | Description | Status |
 | :--- | :--- | :--- | :--- |
-| P1 | T03-01 | Windows Explorer window detection failure | NEW |
+| P1 | T03-01 | Windows Explorer window detection failure | Resolved for HWND/PID targeting; see T-03.4.1 |
 | P2 | T03-02 | In-process extension execution | Confirmed |
 | P3 | T03-03 | Fragile configuration | Confirmed |
 
 ## 13. Recommended Minimal Corrections
-1. **Windows Explorer:** Investigate window title patterns and adjust detection logic.
+1. **Windows Explorer:** Use HWND/PID targeting for duplicate titles; packaged application association is covered under T-03.3 below.
 2. **Configuration:** Migrate to structured config file (T-04).
 3. **Extensions:** Sandbox investigation (post-T-03).
+
+### T-03.4.1 - HWND-based window targeting
+
+#### Implementation
+Window inspection, control actions, control-value reads, and lifecycle actions accept `target_hwnd` with `target_process_id`. The UIA operation requires one matching current top-level HWND, verifies its PID, checks any supplied title, and rechecks HWND/PID at action boundaries. HWND-only requests omit the title constraint. Title-only selection remains supported only when unique; duplicate exact titles fail as ambiguous. The registry continues to route through the existing ToolOrchestrator and desktop observe/interact permissions.
+
+#### Automated focused tests
+Focused HWND and lifecycle tests pass. The final combined T-03 desktop, app lifecycle/discovery, screen capture and authorization suite passed **69 tests** using workspace Python 3.13.2. `git diff --check` passed.
+
+#### Live Windows validation
+The restricted shell saw zero desktop root children. Running the same checks through the authorized interactive desktop context exposed the live UIA desktop; the earlier enumeration failure was due to the execution sandbox boundary.
+
+Two newly opened Explorer windows shared PID **3708**, had distinct HWNDs **919610** and **1968576**, and identical titles `Edith - File Explorer`. Each was inspected independently by HWND+PID and returned 60 controls. Title-only inspection failed with the expected ambiguity error. After closing HWND 919610, the same HWND+PID request rejected it as stale. Cleanup verified that neither test HWND remained. The pre-existing Explorer window (HWND 919282, PID 11088) was preserved.
+
+**Acceptance: PASS.** HWND values remain transient; PID validation does not include a process creation-time token.
+
+### T-03.4.2 - Stale-element recovery and safe dispatch
+
+#### Implementation status
+Control reacquisition is bounded to three UIA tree walks, with a depth limit of 20, a 5,000-element visit cap and 50 ms retry delays. Ambiguous controls are rejected, and HWND/PID are rechecked before dispatch. A wrapper retry flaw was corrected: `act` and `window_action` requests are sent once; an uncertain provider error cannot redispatch the action. Read-only requests retain one bounded retry.
+
+#### Focused tests
+Regression coverage verifies one dispatch for uncertain control and window action errors, bounded stale/not-found behavior, fresh post-action observation and result reporting. The final combined T-03 suite passed **69/69**.
+
+#### Live Windows validation
+The Calculator workflow invoked `num1Button`, `plusButton`, `num1Button`, and `equalButton`; each returned `action_executed=true` and `verified=true`, and a fresh UIA value read returned `Display is 2`. The Explorer probe also closed one test HWND and confirmed subsequent targeting rejected it as stale.
+
+**Acceptance: ACCEPTED WITH LIMITATION.** Live action dispatch and stale-window rejection passed. This run did not force a child control to become stale between discovery and dispatch, so reacquisition during that specific race remains unverified live. Bounded reacquisition and no-redispatch conditions pass focused tests; uncertain post-dispatch outcomes are retained as unverified and are never redispatched.
+
+### T-03.4.3 - ScrollPattern
+
+#### Implementation status
+The existing ScrollPattern support reports availability and percentages, sends native scroll actions, and verifies results. Verification now captures the percentage before dispatch. `set_scroll_percent` verifies the requested axis value rather than merely checking for any change.
+
+#### Focused tests
+The combined T-03 suite passed **69/69**, including percentage argument validation, action dispatch and PowerShell parsing.
+
+#### Live Windows validation
+Explorer `Items View` reported vertical scrolling available at **0%**. A large vertical increment moved it to **99.94%** and returned `verified=true` / `vertical_changed`. Setting the percentage back to 0 returned `verified=false` / `requested_percent_mismatch`; a fresh inspection remained at 99.94%. A scroll action on the top-level window was correctly rejected as unsupported. Only the test-created Explorer window was closed.
+
+An unverified scroll result is now returned with `ok=false`, its `verified=false` detail, and any `action_executed` evidence. This prevents provider no-ops from appearing successful while preserving the fact that dispatch may already have occurred.
+
+**Acceptance: ACCEPTED WITH LIMITATION.** Native scrolling and percentage observation are validated. This Explorer provider did not honor `SetScrollPercent`; that result is reported as failure/unverified. Percentage setting remains provider-dependent.
+
+### Remaining UIA capabilities
+
+| Capability | Focused test/live result | Acceptance |
+| :--- | :--- | :--- |
+| Keyboard and focus | Calculator `num1Button` focus verified; registered keyboard input entered `5`; UIA readback returned `Display is 5`. | PASS |
+| Menus | Paint File menu expanded through UIA; New/Open/Save/Exit menu items were observed. | PASS |
+| Dialogs | Paint File > Open produced a UIA child window named `Open` with file-picker controls. The desktop window list did not expose it separately. File > Exit closed the test-created Paint instance. | PASS with provider note |
+| Minimized/offscreen | Calculator minimize and restore verified. Minimized observation reported state `Minimized` and zero bounds; restore returned `Normal`. Some descendants continued to report `offscreen=false`; this provider-specific child state remains unreliable. | ACCEPTED WITH LIMITATION |
+| OCR fallback/pointer integration | Live RapidOCR extracted 60 text rows from the visible desktop. Registered `desktop_find_text` found one unique visible browser-tab label; registered `desktop_pointer` moved the pointer to that fresh target after the centralized confirmation flow. No click was sent. | PASS |
+
+Earlier Calculator/Paint exact-label probes returned no matches, but the OCR service was available. A live registered-tool probe later confirmed text extraction and one unique target, followed by a confirmed pointer move. Existing OCR unit coverage passed in the combined test run.
+
+### T-03.3 - Application discovery and lifecycle closure update
+
+#### Implementation status
+Representative packaged-app runs cover dynamic discovery, launch, HWND observation, UIA interaction and window closure. Packaged app association previously treated `explorer.exe` as the application process and could report unrelated Explorer windows. It now associates a candidate only when its title is the exact discovered app name or ends in ` - <app name>`, and a UIA descendant process has the exact native AppUserModelID from discovery.
+
+#### Focused tests
+The combined T-03 suite passed **69/69**, including packaged AppUserModelID and title matching cases.
+
+#### Live Windows validation
+- **Calculator:** No pre-existing process/window; discovered and launched through the registered tool; a new window was detected; `get_application_windows` returned `resolved`; UIA `1 + 1 =` verified result 2; the exact test HWND was closed.
+- **Paint:** No pre-existing process/window; launched through the registered tool; dynamic title `Untitled - Paint` associated to the discovered AppUserModelID; a clean probe returned one resolved window; File > Exit closed it and a fresh list had no Paint window.
+- **Notepad path alias:** Discovery resolved `C:\Windows\System32\notepad.exe`, but Windows opened a Notepad process with a restored `test_live_mic.py` tab and a different process identity. `get_application_windows` for the system executable returned `not_found`; HWND inspection worked. No document text was changed; only the newly created window was closed.
+
+**Acceptance: ACCEPTED for representative packaged apps (Calculator and Paint), with a documented launcher limitation:** forwarded executable aliases such as System32 Notepad may not associate with the eventual process identity. The path-alias probe returned `not_found`, not an unrelated window.
+
+### Integrated desktop workflow
+
+The centrally dispatched Calculator workflow completed dynamic discovery, launch, desktop observation, HWND+PID inspection, four UIA button actions, fresh result verification (`Display is 2`) and closure of the exact test-created HWND. No pre-existing application window was closed.
+
+### T-03 closure status
+
+**T-03 accepted with documented Windows/provider limitations.** T-03.1 remains accepted and T-03.2 remains completed/frozen. T-03.3 representative packaged apps, T-03.4.1 HWND targeting, OCR/pointer integration, keyboard/focus, and integrated Calculator workflow passed. T-03.4.2's bounded recovery and no-redispatch behavior pass focused tests and normal live actions; a forced live child-control stale race was not executed. T-03.4.3 native scrolling passed, while this Explorer provider did not honor `SetScrollPercent`; unverified scroll actions now fail with explicit evidence. Minimized/offscreen child flags and Notepad alias association remain provider/launcher-dependent. These limitations do not block acceptance of the validated core; unsupported or unverified behavior is not represented as success.
+
+Final closure regression after the scroll-result correction: **47 focused tests passed** across desktop interaction, HWND targeting, window lifecycle and application lifecycle; `git diff --check` passed. The earlier broader combined T-03 regression remains **69 passed**.

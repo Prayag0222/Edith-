@@ -80,17 +80,64 @@ def read_page_text(tab_index: int = 0, *, cancellation_event=None):
         try:
             page = _page(pages, tab_index)
             page.set_default_timeout(4000)
+            page.wait_for_function(
+                "() => Boolean(document.body && document.body.innerText.trim())",
+                timeout=8000,
+            )
             body = page.locator("body")
-            body.wait_for(state="visible", timeout=4000)
             result = body.evaluate(
                 "element => { const text = element.innerText || ''; return { text: text.slice(0, 8000), truncated: text.length > 8000 }; }",
             )
+            if not result.get("text", "").strip():
+                return {"ok": False, "error": "Browser page has no visible text to inspect"}
             return {"ok": True, "title": page.title()[:300],
                     "text": result.get("text", ""), "truncated": bool(result.get("truncated"))}
         finally:
             manager.stop()
     except Exception as exc:
         return {"ok": False, "error": f"Browser page inspection failed ({type(exc).__name__})"}
+
+
+def inspect_interactive_elements(tab_index: int = 0, limit: int = 40, *, cancellation_event=None):
+    """Return bounded visible controls with semantic locator hints."""
+    if cancellation_event and cancellation_event.is_set():
+        return {"ok": False, "error": "Browser inspection cancelled"}
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        return {"ok": False, "error": "Element limit must be between 1 and 100"}
+    try:
+        manager, browser, pages = _session()
+        try:
+            page = _page(pages, tab_index)
+            try:
+                page.wait_for_function(
+                    "() => Boolean(document.body && document.body.innerText.trim().length > 10)",
+                    timeout=5000,
+                )
+            except Exception:
+                pass
+            elements = page.evaluate("""limit => {
+              const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="combobox"],[role="textbox"],[tabindex]:not([tabindex="-1"])';
+              const roleFor = e => e.getAttribute('role') || ({A:'link',BUTTON:'button',TEXTAREA:'textbox',SELECT:'combobox',INPUT:(e.type==='search'?'searchbox':e.type==='button'?'button':'textbox')})[e.tagName] || '';
+              const visible = e => { const r=e.getBoundingClientRect(),s=getComputedStyle(e); return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'; };
+              return [...document.querySelectorAll(selector)].filter(visible).slice(0,limit+1).map(e => {
+                const role=roleFor(e), placeholder=e.getAttribute('placeholder')||'',
+                  name=(e.getAttribute('aria-label')||e.labels?.[0]?.innerText||placeholder||e.getAttribute('title')||e.innerText||e.value||'').trim().slice(0,160),
+                  id=e.id||'';
+                let locator=null;
+                if(placeholder) locator={strategy:'placeholder',target:placeholder};
+                else if(role&&name) locator={strategy:'role',target:role+'|'+name};
+                else if(id&&/^[A-Za-z][A-Za-z0-9_-]{0,100}$/.test(id)) locator={strategy:'css',target:'#'+id};
+                else if(e.matches('input[type="text"],input[type="search"],textarea,select')) locator={strategy:'css',target:e.tagName.toLowerCase()+(e.type?'[type="'+e.type+'"]':'')};
+                return {role,name,tag:e.tagName.toLowerCase(),type:e.getAttribute('type')||'',placeholder,locator};
+              });
+            }""", limit)
+            truncated = len(elements) > limit
+            return {"ok": True, "untrusted_page_data": True, "elements": elements[:limit],
+                    "truncated": truncated}
+        finally:
+            manager.stop()
+    except Exception as exc:
+        return {"ok": False, "error": f"Browser element inspection failed ({type(exc).__name__})"}
 
 
 def navigate(url: str, tab_index: int = 0, *, cancellation_event=None):
@@ -113,6 +160,28 @@ def navigate(url: str, tab_index: int = 0, *, cancellation_event=None):
             manager.stop()
     except Exception as exc:
         return {"ok": False, "error": f"Browser navigation failed ({type(exc).__name__})"}
+
+
+def scroll(tab_index: int = 0, direction: str = "down", amount: int = 600,
+           *, cancellation_event=None):
+    """Scroll a connected page and return its resulting viewport position."""
+    if cancellation_event and cancellation_event.is_set():
+        return {"ok": False, "error": "Browser scrolling cancelled"}
+    if direction not in {"up", "down"} or isinstance(amount, bool) or not isinstance(amount, int) or not 1 <= amount <= 3000:
+        return {"ok": False, "error": "Scroll direction or amount is invalid"}
+    try:
+        manager, browser, pages = _session()
+        try:
+            page = _page(pages, tab_index)
+            delta = amount if direction == "down" else -amount
+            page.mouse.wheel(0, delta)
+            page.wait_for_timeout(100)
+            position = page.evaluate("() => ({x: window.scrollX, y: window.scrollY})")
+            return {"ok": True, "scroll_x": position["x"], "scroll_y": position["y"]}
+        finally:
+            manager.stop()
+    except Exception as exc:
+        return {"ok": False, "error": f"Browser scrolling failed ({type(exc).__name__})"}
 
 
 def _save_download(download, downloads_dir: Path, max_bytes: int = 50 * 1024 * 1024):
@@ -154,7 +223,11 @@ def _locator(page, strategy: str, target: str):
         return page.get_by_placeholder(target, exact=True)
     if strategy == "text":
         return page.get_by_text(target, exact=True)
-    if strategy == "css" and target.startswith(("#", "[", ".")) and not any(c in target for c in "{};"):
+    safe_control_selector = re.fullmatch(
+        r'(?:input|button|textarea|select)\[(?:type|name|id|aria-label|placeholder)="[A-Za-z0-9 _.-]{1,100}"\]',
+        target,
+    )
+    if strategy == "css" and (target.startswith(("#", "[", ".")) or safe_control_selector) and not any(c in target for c in "{};"):
         return page.locator(target)
     raise ValueError("Unsupported or unsafe semantic locator")
 
@@ -163,15 +236,26 @@ def interact(action: str, strategy: str, target: str, tab_index: int = 0,
              value: str = "", *, cancellation_event=None):
     if cancellation_event and cancellation_event.is_set():
         return {"ok": False, "error": "Browser action cancelled"}
-    if action not in {"click", "fill", "download"}:
+    if action not in {"click", "fill", "press_key", "download"}:
         return {"ok": False, "error": "Unsupported browser action"}
     if action == "fill" and (not isinstance(value, str) or len(value) > 4000):
         return {"ok": False, "error": "Browser field value exceeds its limit"}
+    if action == "press_key" and (not isinstance(target, str) or len(target) > 50):
+        return {"ok": False, "error": "Browser press_key requires a bounded key target"}
     try:
         manager, browser, pages = _session()
         try:
             page = _page(pages, tab_index)
             page.set_default_timeout(4000)
+            if action == "press_key":
+                page.keyboard.press(target, timeout=4000)
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                return {"ok": True, "action": action, "performed": True, "verified": True,
+                        "key": target,
+                        "url": page.url[:500], "title": page.title()[:300]}
             locator = _locator(page, strategy, target)
             count = locator.count()
             if count != 1:
@@ -180,8 +264,19 @@ def interact(action: str, strategy: str, target: str, tab_index: int = 0,
             if cancellation_event and cancellation_event.is_set():
                 return {"ok": False, "error": "Browser action cancelled"}
             if action == "click":
+                before_url = page.url
+                before_title = page.title()
                 locator.click(timeout=4000)
-                return {"ok": True, "action": action, "submitted": True, "verified": False}
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                after_url = page.url
+                after_title = page.title()
+                navigated = after_url != before_url or after_title != before_title
+                return {"ok": True, "action": action, "performed": True, "verified": True,
+                        "navigated": navigated,
+                        "url": after_url[:500], "title": after_title[:300]}
             if action == "download":
                 with page.expect_download(timeout=10000) as pending:
                     locator.click(timeout=4000)
@@ -191,9 +286,9 @@ def interact(action: str, strategy: str, target: str, tab_index: int = 0,
                 return _save_download(pending.value, Path.home() / "Downloads")
             locator.fill(value, timeout=4000)
             if cancellation_event and cancellation_event.is_set():
-                return {"ok": True, "action": action, "submitted": True, "verified": False,
+                return {"ok": True, "action": action, "performed": True, "verified": False,
                         "note": "Cancellation arrived after field input"}
-            return {"ok": True, "action": action, "submitted": True,
+            return {"ok": True, "action": action, "performed": True,
                     "verified": locator.input_value(timeout=2000) == value}
         finally:
             manager.stop()

@@ -105,6 +105,64 @@ class AgentOrchestrationTests(unittest.TestCase):
         self.assertEqual(effects, ["changed"])
         self.assertEqual(task.status, TaskStatus.COMPLETED)
 
+    def test_failed_condition_branch_cannot_ignore_another_failed_dependency(self):
+        calls = []
+        registry = ToolRegistry()
+        for name in ("fail_a", "fail_b"):
+            registry.register(ToolSpec(name=name, description=name, domain="test", risk="read_only",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                handler=lambda name=name: calls.append(name) or {"ok": False, "error": name}))
+        registry.register(ToolSpec(name="must_not_run", description="guard", domain="test", risk="read_only",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=lambda: calls.append("must_not_run") or {"value": True}))
+        executor = ToolOrchestrator(registry, permission_manager=PermissionManager(), event_bus_instance=EventBus())
+        plan = ExecutionPlan.from_dict({"goal": "stop after failed prerequisites", "steps": [
+            {"id": "a", "description": "first failure", "tool": "fail_a"},
+            {"id": "b", "description": "recovery attempt fails", "tool": "fail_b",
+             "depends_on": ["a"], "condition": {"step_id": "a", "status": "failed"}},
+            {"id": "c", "description": "must wait for both", "tool": "must_not_run",
+             "depends_on": ["a", "b"], "condition": {"step_id": "b", "status": "failed"}},
+        ]})
+
+        class FixedPlanner:
+            def plan(self, *args, **kwargs):
+                return plan
+
+        controller = OrchestrationController(EventBus())
+        engine = ExecutionEngine(planner=FixedPlanner(), executor=executor,
+                                 planning_service=PlanningService(), orchestration_controller=controller)
+        result = engine.run("stop after failed prerequisites", llm=object())
+        self.assertIn(result["status"], {"failed", "partially_completed"})
+        self.assertNotEqual(result["status"], "completed")
+        self.assertEqual(calls, ["fail_a", "fail_b"])
+
+    def test_successful_failed_step_fallback_can_complete_verified_task(self):
+        calls = []
+        registry = ToolRegistry()
+        registry.register(ToolSpec(name="fail", description="primary", domain="test", risk="read_only",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=lambda: calls.append("primary") or {"ok": False, "error": "unavailable"}))
+        registry.register(ToolSpec(name="fallback", description="fallback", domain="test", risk="read_only",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=lambda: calls.append("fallback") or {"value": "recovered"}))
+        executor = ToolOrchestrator(registry, permission_manager=PermissionManager(), event_bus_instance=EventBus())
+        plan = ExecutionPlan.from_dict({"goal": "recover with fallback", "steps": [
+            {"id": "primary", "description": "try primary", "tool": "fail"},
+            {"id": "fallback", "description": "run fallback", "tool": "fallback",
+             "depends_on": ["primary"], "condition": {"step_id": "primary", "status": "failed"}},
+        ]})
+
+        class FixedPlanner:
+            def plan(self, *args, **kwargs):
+                return plan
+
+        controller = OrchestrationController(EventBus())
+        engine = ExecutionEngine(planner=FixedPlanner(), executor=executor,
+                                 planning_service=PlanningService(), orchestration_controller=controller)
+        result = engine.run("recover with fallback", llm=object())
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(calls, ["primary", "fallback"])
+
 
 if __name__ == "__main__":
     unittest.main()

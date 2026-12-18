@@ -1,6 +1,6 @@
 # IA-08 Implementation Plan — Agent Orchestration
 
-## Current implementation
+## Initial audit snapshot (superseded by T-04 closure below)
 
 - `app/core/orchestration_controller.py` creates in-memory lifecycle tasks and emits create/status/complete/fail events. `TaskStatus` in `app/core/lifecycle_models.py` has only received, running, completed, failed and cancelled; it has no transition validation, pause, clarification/authorization wait, partial completion or durable state.
 - `app/core/assistant.py` uses IA-05 request understanding and context assembly, but then streams the regular LLM path. It marks a task completed when any response text was generated, even if requested actions were not verified; `task_outcome` remains unknown.
@@ -11,7 +11,7 @@
 - `app/tools/registry.py`, `ToolOrchestrator`, `PermissionManager`, capability discovery and IA-07 adapters provide the sole authorized capability path. The executor supports one-shot confirmation, per-tool cancellation and bounded handlers; it does not cancel or checkpoint a whole task. `app/core/events.py` has task lifecycle and tool events but no step/progress/recovery events.
 - `ContextAssembler` supplies bounded task-relevant IA-05 context. Conversation memory is separate. `app/core/repository.py` captures metadata-only tool events, while `ExecutionEngine` currently persists `str(ToolResult.output)` in experience traces; IA-08 must not copy raw outputs or arguments into durable checkpoints.
 
-## Confirmed gaps
+## Initial gap assessment (superseded by T-04 closure below)
 
 There is no validated, provider-independent executable plan contract; dependency/conditional scheduling; production plan-execution loop; per-step evidence-based verification; safe retry/idempotency policy; task-wide cancellation; permission/clarification suspension and resume; durable execution checkpoints; progress reporting; or verified overall-goal completion. The current plan retry loop can repeat completed side effects, and its success criterion is insufficient for autonomous execution.
 
@@ -57,3 +57,15 @@ The assistant routes action-oriented requests through the orchestration loop whi
 ## Constraints and phase boundary
 
 Target the current Windows 11/Python environment and local-first operation. Reuse SQLite, the existing EventBus, registry, provider adapters, context and memory boundaries; no new service or dependency is presently justified. UIA/OCR/browser verification is environment-dependent and must be reported as mocked or live. IA-09 learning/proactivity, IA-10 remote integrations and changes to model routing based on experience remain out of scope.
+
+## T-04 closure record
+
+**Status: ACCEPTED for bounded single-agent workflows.** The existing Planner, ExecutionEngine, Verifier, ToolOrchestrator, ToolRegistry, PermissionManager, EventBus, OrchestrationController and PlanningService are reused. Plans are bounded and validated, dependencies are ordered, dispatch goes through centralized authorization, side effects require independent read-only assertions, confirmation pauses/resumes the queued call, and verified checkpoints omit raw arguments and outputs. Retry/replan limits and task state reporting are enforced.
+
+A dependency failure branch could previously proceed when another prerequisite had failed. Scheduling now requires every non-conditional prerequisite to succeed; a failed prerequisite is recoverable only through its declared condition, and the task cannot complete unless a recovery branch succeeds. Focused regression coverage exercises both safe blocking and successful fallback.
+
+**Automated verification:** `tests/test_agent_orchestration.py`, `tests/test_lifecycle_verification.py`, `tests/test_planning_engine.py`, `tests/test_universal_tool_infrastructure.py`, `tests/test_tool_authorization.py`, `tests/test_tool_authorization_runnable.py`, `tests/test_local_interactive_authorization_policy.py`, `tests/test_main_lifecycle.py`, and `tests/test_lifecycle.py`: **65 passed**.
+
+**Integrated workflow:** The real `ExecutionEngine` and `Planner` used the registered `create_file` and `read_file` tools through `ToolOrchestrator` and local workspace authorization. The two-step dependency workflow independently verified file contents and completed with `task_outcome=succeeded`; both steps produced execution and verification evidence. Scratch files and database were removed after the run.
+
+**Limitations:** Planning used a deterministic test LLM response rather than a live model. No parallel/distributed execution or advanced multi-agent coordination is included; those remain deferred. Natural-language `success_criteria` guide planning but are not separately interpreted by a second model; completion requires every executed step to pass its read-only verification.

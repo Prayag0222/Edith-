@@ -104,7 +104,10 @@ class ToolOrchestrator:
             execution_duration=float(result.get("execution_duration", 0.0)),
             status=result.get("status", "succeeded" if result.get("ok") else "failed"),
             error_code=result.get("error_code"),
-            metadata={"provider": call.provider},
+            metadata={"provider": call.provider, **{
+                key: result[key] for key in ("confirmation_id", "confirmation_command")
+                if result.get(key)
+            }},
         )
 
     def execute_plan(self, tool_calls: List[ToolCall], *,

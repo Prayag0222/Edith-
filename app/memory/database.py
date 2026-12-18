@@ -7,7 +7,7 @@ from app.core.config import settings
 
 
 DATABASE_PATH = Path(settings.EDITH_DB_PATH).expanduser()
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 _INITIALIZATION_LOCK = threading.RLock()
 _REQUIRED_TABLES = {
@@ -174,6 +174,8 @@ def _initialize_schema(connection):
                         ON DELETE SET NULL,
                     valid_from TEXT,
                     valid_to TEXT,
+                    session_id TEXT,
+                    consumed_at TEXT,
                     status TEXT NOT NULL DEFAULT 'current'
                 )
             """)
@@ -289,6 +291,24 @@ def _initialize_schema(connection):
                     """ALTER TABLE user_model_inference_evidence
                        ADD COLUMN evidence_role TEXT NOT NULL DEFAULT 'supporting'
                        CHECK (evidence_role IN ('supporting', 'contradictory'))"""
+                )
+
+            # Phase T-06: structured memories gained session scoping and one-shot
+            # consumption tracking. Additive columns keep existing databases
+            # working — retrieval falls back gracefully when the columns are absent.
+            structured_columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(structured_memories)"
+                )
+            }
+            if "session_id" not in structured_columns:
+                connection.execute(
+                    "ALTER TABLE structured_memories ADD COLUMN session_id TEXT"
+                )
+            if "consumed_at" not in structured_columns:
+                connection.execute(
+                    "ALTER TABLE structured_memories ADD COLUMN consumed_at TEXT"
                 )
 
             # Agent execution traces are separate from user memory. By default

@@ -1,4 +1,4 @@
-# VESPER --- Master Engineering Roadmap
+﻿# VESPER --- Master Engineering Roadmap
 
 ## Building a JARVIS-like personal AI computer agent
 
@@ -689,6 +689,15 @@ Support actual development workflows:
 -   Interaction fallback strategy.
 -   Documentation and tests.
 
+**T-03 closure:** The focused Windows desktop/filesystem validation slice is
+accepted with documented limitations. Automated and live evidence is recorded
+in `docs/testing/T-03_WINDOWS_DESKTOP_FILESYSTEM_VALIDATION.md`. HWND targeting,
+central authorization, representative packaged-app workflows, OCR targeting,
+and safe action reporting passed. Explorer `SetScrollPercent`, child-control
+stale-race reproduction, minimized/offscreen child state, and executable-alias
+association remain provider- or launcher-dependent; unverified behavior is
+reported as such and does not block acceptance of the validated core.
+
 **Exit criteria:** VESPER can operate supported and unfamiliar
 applications using generic computer interaction, and can execute
 meaningful development tasks in authorized workspaces.
@@ -776,6 +785,14 @@ Implement:
 
 **Exit criteria:** VESPER can complete complex multi-step tasks, adapt
 to reasonable failures and provide evidence of completion.
+
+**T-04 status:** The bounded single-agent workflow and task-execution scope is
+accepted. Registered-tool execution, dependency and conditional recovery,
+central authorization, independent step verification, lifecycle reporting and
+a real two-step filesystem workflow passed focused validation. See
+`docs/roadmap/IA-08_IMPLEMENTATION_PLAN.md` for test evidence. Advanced
+multi-agent coordination and distributed/parallel execution remain deferred;
+this T-04 acceptance does not claim completion of every broader IA-08 goal.
 
 ------------------------------------------------------------------------
 
@@ -1215,3 +1232,46 @@ Individual phase implementation plans may add technical detail,
 acceptance tests and task breakdowns, but must not silently remove or
 redefine these goals. Any change to phase scope must be explicitly
 reviewed and recorded here.
+
+## T-06 stabilization checkpoint
+
+**Status: NOT ACCEPTED; partial live baseline recorded.** Earlier
+capability-focused tests passed 230 tests. The latest focused T-06 regression
+batch passed **23 tests** after updating stale STT test fixtures to the current
+IndicTranscribe result/config contract. Python 3.13.2 and pytest 9.2.0 run
+successfully when invoked with access to the existing interpreter; the earlier
+“Access is denied” was the restricted execution boundary, not a broken venv.
+
+Live browser results are split by integration. A connected Chrome page
+successfully searched YouTube for “python tutorial,” exposed video results,
+scrolled, and opened a result. Earlier isolated CDP checks through VESPER's
+adapter passed Example.com and an httpbin form workflow. In the latest isolated
+adapter run, YouTube navigation returned but extraction timed out and semantic
+result click failed. Extending the wait did not fix it and was reverted. The
+normal app has no configured loopback CDP endpoint; app-level YouTube workflow
+and scrolling/tab operations through VESPER remain unverified (no browser
+scroll tool is registered).
+
+A normal app startup loaded memory embeddings, Piper voices, AEC/loopback,
+IndicTranscribe OpenVINO on CPU, microphone, tray and UI bridge. In a human
+microphone trial, “Open Notepad” was transcribed accurately twice. Both
+orchestration tasks failed because Planner rejected the returned plan as
+invalid (`ValueError`); Notepad was not launched. The planner currently logs
+only the exception type, so the exact contract violation was not captured.
+This is a confirmed voice-to-action blocker, separate from STT. Hindi, mixed
+language and the other requested spoken commands were not tested live. The
+production model is IndicTranscribe, not Whisper; default language is Hindi
+mixed mode. No speculative STT change was made.
+
+The user-spoken wake event in this run was expected; it does not validate the
+previously observed startup false wake. The false-wake cause remains
+unconfirmed and unchanged. Startup succeeded; this run required force-stopping
+only the exact app PID after Ctrl+C and window-close attempts failed, so this
+run does not prove graceful shutdown. A prior run recorded clean audio/TTS/tray
+shutdown, but process/resource cleanup was not rechecked here. Live single-run
+latencies: STT 0.35–0.43 s, memory retrieval 0.24–0.53 s, planner response
+about 11–15 s; TTS reported first audio 11.5–24.9 s and total 13.8–27.3 s.
+The TTS timer begins before streamed text is available, so those figures
+include upstream queue/model wait and are not isolated synthesis timings. No
+sustained CPU/RAM/GPU profiling was done. These limits and the live planner
+failure keep T-06 **not accepted**; this is a provisional baseline only.

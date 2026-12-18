@@ -62,6 +62,16 @@ def test_schema_rejects_nested_unknown_fields_and_boolean_as_integer():
     assert executor.execute("strict", {"count": 1, "nested": {"name": "x", "extra": 1}})["error_code"] == "invalid_arguments"
 
 
+def test_dispatch_preserves_confirmation_reference_for_model_feedback():
+    registry = ToolRegistry()
+    registry.register(make_spec("needs_approval", risk="normal"))
+    executor = ToolOrchestrator(registry, event_bus_instance=EventBus())
+    result = executor.dispatch(ToolCall("approval-call", "needs_approval", {}, "ollama"))
+    assert result.status == "confirmation_required"
+    assert result.metadata["confirmation_id"]
+    assert result.metadata["confirmation_command"] == f"confirm {result.metadata['confirmation_id']}"
+
+
 def test_normal_and_fast_route_share_confirmation_policy_and_plan_stops():
     calls = []
     registry = ToolRegistry()
@@ -204,6 +214,138 @@ def test_ollama_native_response_uses_central_executor(monkeypatch):
     result = "".join(client._generate_stream([{"role": "user", "content": "echo"}]))
     assert result == "complete"
     assert calls == ["local"]
+
+
+def test_ollama_returns_tool_observations_for_bounded_next_model_turn(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import app.llm.client as llm_module
+    from app.llm.client import OllamaClient
+
+    observed = []
+    registry = ToolRegistry()
+    registry.register(make_spec("observe", handler=lambda: {"value": "from first tool"}))
+    registry.register(make_spec("consume", handler=lambda value: observed.append(value) or {"read": value}))
+    executor = ToolOrchestrator(registry, event_bus_instance=EventBus())
+    monkeypatch.setattr(llm_module, "orchestrator", executor)
+    monkeypatch.setattr(llm_module, "get_tool_schemas", lambda _query: executor.authorized_schemas())
+    monkeypatch.setattr(llm_module, "model_manager", SimpleNamespace(
+        state=SimpleNamespace(active=SimpleNamespace(provider="ollama", model="fixture")),
+        note_inference_result=lambda *_args, **_kwargs: None,
+    ))
+    responses = iter([
+        [{"message": {"tool_calls": [{"id": "1", "function": {
+            "name": "observe", "arguments": "{}"}}]}, "done": True}],
+        [{"message": {"tool_calls": [{"id": "2", "function": {
+            "name": "consume", "arguments": '{"value":"from first tool"}'}}]}, "done": True}],
+        [{"message": {"content": "Verified from the observation."}, "done": True}],
+    ])
+    payloads = []
+
+    class FakeResponse:
+        def __init__(self, items): self.items = items
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def __iter__(self): return iter(json.dumps(item).encode() for item in self.items)
+
+    def fake_urlopen(request, **_kwargs):
+        payloads.append(json.loads(request.data))
+        return FakeResponse(next(responses))
+
+    monkeypatch.setattr(llm_module.urllib.request, "urlopen", fake_urlopen)
+    client = OllamaClient(edith=None)
+    monkeypatch.setattr(client, "_build_messages", lambda *_args, **_kwargs: [
+        {"role": "system", "content": "fixture system"},
+        {"role": "user", "content": "observe then use the result"}])
+    result = "".join(client._generate_stream([{"role": "user", "content": "observe then use the result"}]))
+    assert result == "Verified from the observation."
+    assert observed == ["from first tool"]
+    assert all(payload["tools"] for payload in payloads)
+    assert any(message.get("role") == "tool" for message in payloads[1]["messages"])
+    assert any("continue the user's explicit request" in message.get("content", "")
+               for message in payloads[1]["messages"] if message.get("role") == "system")
+    assert any("matching locators returned by browser_inspect_elements" in message.get("content", "")
+               for message in payloads[1]["messages"] if message.get("role") == "system")
+    assert any("Filling a field does not submit a form" in message.get("content", "")
+               for message in payloads[1]["messages"] if message.get("role") == "system")
+
+
+def test_ollama_reuses_failed_duplicate_result_without_repeating_or_mismatching_call_id(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import app.llm.client as llm_module
+    from app.llm.client import OllamaClient
+
+    executions = []
+    registry = ToolRegistry()
+    registry.register(make_spec("fails_once", handler=lambda: executions.append(1) or {
+        "ok": False, "error": "expected failure"}))
+    executor = ToolOrchestrator(registry, event_bus_instance=EventBus())
+    monkeypatch.setattr(llm_module, "orchestrator", executor)
+    monkeypatch.setattr(llm_module, "get_tool_schemas", lambda _query: executor.authorized_schemas())
+    monkeypatch.setattr(llm_module, "model_manager", SimpleNamespace(
+        state=SimpleNamespace(active=SimpleNamespace(provider="ollama", model="fixture")),
+        note_inference_result=lambda *_args, **_kwargs: None))
+    responses = iter([
+        [{"message": {"tool_calls": [{"id": "call-1", "function": {
+            "name": "fails_once", "arguments": "{}"}}]}, "done": True}],
+        [{"message": {"tool_calls": [{"id": "call-2", "function": {
+            "name": "fails_once", "arguments": "{}"}}]}, "done": True}],
+        [{"message": {"content": "The operation failed."}, "done": True}],
+    ])
+    payloads = []
+    class Response:
+        def __init__(self, items): self.items = items
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def __iter__(self): return iter(json.dumps(item).encode() for item in self.items)
+    def open_request(request, **_kwargs):
+        payloads.append(json.loads(request.data))
+        return Response(next(responses))
+    monkeypatch.setattr(llm_module.urllib.request, "urlopen", open_request)
+    client = OllamaClient(edith=None)
+    monkeypatch.setattr(client, "_build_messages", lambda *_args, **_kwargs: [
+        {"role": "user", "content": "run the tool"}])
+    result = "".join(client._generate_stream([{"role": "user", "content": "run the tool"}]))
+    second_tool_message = [m for m in payloads[2]["messages"] if m.get("role") == "tool"][-1]
+    assert result == "The operation failed."
+    assert executions == [1]
+    assert second_tool_message["tool_call_id"] == "call-2"
+    assert '"success": false' in second_tool_message["content"]
+
+
+def test_ollama_tool_call_loop_stops_at_five_rounds(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    import app.llm.client as llm_module
+    from app.llm.client import OllamaClient
+
+    executions, payloads = [], []
+    registry = ToolRegistry()
+    registry.register(make_spec("repeat", handler=lambda: executions.append(1) or {"ok": True}))
+    executor = ToolOrchestrator(registry, event_bus_instance=EventBus())
+    monkeypatch.setattr(llm_module, "orchestrator", executor)
+    monkeypatch.setattr(llm_module, "get_tool_schemas", lambda _query: executor.authorized_schemas())
+    monkeypatch.setattr(llm_module, "model_manager", SimpleNamespace(
+        state=SimpleNamespace(active=SimpleNamespace(provider="ollama", model="fixture")),
+        note_inference_result=lambda *_args, **_kwargs: None))
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def __iter__(self): return iter([json.dumps({"message": {"tool_calls": [{
+            "id": f"call-{len(payloads)}", "function": {"name": "repeat", "arguments": "{}"}}]},
+            "done": True}).encode()])
+    def open_request(request, **_kwargs):
+        payloads.append(json.loads(request.data))
+        return Response()
+    monkeypatch.setattr(llm_module.urllib.request, "urlopen", open_request)
+    client = OllamaClient(edith=None)
+    monkeypatch.setattr(client, "_build_messages", lambda *_args, **_kwargs: [
+        {"role": "user", "content": "repeat"}])
+    result = "".join(client._generate_stream([{"role": "user", "content": "repeat"}]))
+    assert len(payloads) == 5
+    assert executions == [1]
+    assert "tool-call limit" in result
 
 
 def test_controlled_json_fallback_uses_same_authorization_gate():

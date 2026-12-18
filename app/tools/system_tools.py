@@ -647,6 +647,69 @@ def close_application(app_name: str):
         return _safe_dict(False, status="close_failed", app=raw_name, error=str(exc))
 
 
+def _packaged_app_id(application):
+    arguments = str(getattr(application, "arguments", "") or "").strip()
+    prefix = "shell:AppsFolder\\"
+    if arguments.casefold().startswith(prefix.casefold()):
+        return arguments[len(prefix):].strip().casefold()
+    return ""
+
+
+def _packaged_title_matches(application, title: str) -> bool:
+    normalized_title = str(title or "").casefold()
+    normalized_name = str(application.name or "").casefold()
+    return bool(normalized_name and (
+        normalized_title == normalized_name
+        or normalized_title.endswith(" - " + normalized_name)
+    ))
+
+
+def _process_application_user_model_id(pid: int) -> str:
+    """Return the Windows AppUserModelID for a process, if it has one."""
+    if os.name != "nt":
+        return ""
+    handle = None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.wintypes.DWORD, ctypes.wintypes.BOOL,
+                                 ctypes.wintypes.DWORD]
+        open_process.restype = ctypes.wintypes.HANDLE
+        get_app_id = kernel32.GetApplicationUserModelId
+        get_app_id.argtypes = [ctypes.wintypes.HANDLE,
+                               ctypes.POINTER(ctypes.wintypes.UINT),
+                               ctypes.wintypes.LPWSTR]
+        get_app_id.restype = ctypes.wintypes.LONG
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.wintypes.HANDLE]
+        close_handle.restype = ctypes.wintypes.BOOL
+        handle = open_process(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        length = ctypes.wintypes.UINT(512)
+        buffer = ctypes.create_unicode_buffer(length.value)
+        if get_app_id(handle, ctypes.byref(length), buffer) != 0:
+            return ""
+        return buffer.value.casefold()
+    except (AttributeError, OSError, TypeError, ValueError):
+        return ""
+    finally:
+        if handle:
+            try:
+                close_handle(handle)
+            except Exception:
+                pass
+
+
+def _packaged_window_process_ids(application, title: str, descendant_process_ids) -> list[int]:
+    expected_app_id = _packaged_app_id(application)
+    if not expected_app_id or not _packaged_title_matches(application, title):
+        return []
+    return sorted({int(pid) for pid in descendant_process_ids
+                   if int(pid) > 0 and
+                   _process_application_user_model_id(int(pid)) == expected_app_id})
+
+
 def get_application_windows(app_name: str):
     """Enumerate visible top-level Windows owned by one resolved application's process tree."""
     raw_name = str(app_name or "").strip()
@@ -662,23 +725,24 @@ def get_application_windows(app_name: str):
     application = outcome.application
     executable = os.path.normpath(os.path.expandvars(application.executable))
     process_ids = set()
-    try:
-        import psutil
-        for proc in psutil.process_iter(["pid", "name", "exe"]):
-            try:
-                info = proc.info
-                exe = str(info.get("exe") or "")
-                process_name = str(info.get("name") or "").casefold()
-                matches = (
-                    os.path.normcase(os.path.normpath(exe)) == os.path.normcase(os.path.normpath(executable))
-                    if exe else process_name == str(application.process_name or "").casefold()
-                )
-                if matches:
-                    process_ids.add(proc.pid)
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                continue
-    except Exception:
-        pass
+    if application.source != "packaged":
+        try:
+            import psutil
+            for proc in psutil.process_iter(["pid", "name", "exe"]):
+                try:
+                    info = proc.info
+                    exe = str(info.get("exe") or "")
+                    process_name = str(info.get("name") or "").casefold()
+                    matches = (
+                        os.path.normcase(os.path.normpath(exe)) == os.path.normcase(os.path.normpath(executable))
+                        if exe else process_name == str(application.process_name or "").casefold()
+                    )
+                    if matches:
+                        process_ids.add(proc.pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+        except Exception:
+            pass
 
     try:
         user32 = ctypes.windll.user32
@@ -686,26 +750,51 @@ def get_application_windows(app_name: str):
         get_pid.argtypes = [ctypes.wintypes.HWND, ctypes.POINTER(ctypes.wintypes.DWORD)]
         get_pid.restype = ctypes.wintypes.DWORD
         callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-        windows = []
+        candidate_windows = []
 
         def visit(hwnd, _):
             if user32.IsWindowVisible(hwnd):
                 pid = ctypes.wintypes.DWORD()
                 get_pid(hwnd, ctypes.byref(pid))
-                if pid.value in process_ids:
-                    length = user32.GetWindowTextLengthW(hwnd)
-                    if length:
-                        title = ctypes.create_unicode_buffer(length + 1)
-                        user32.GetWindowTextW(hwnd, title, length + 1)
-                        windows.append({
-                            "hwnd": int(hwnd),
-                            "pid": pid.value,
-                            "title": title.value[:500],
-                            "minimized": bool(user32.IsIconic(hwnd)),
-                        })
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length:
+                    title = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, title, length + 1)
+                    candidate_windows.append({
+                        "hwnd": int(hwnd),
+                        "pid": pid.value,
+                        "title": title.value[:500],
+                        "minimized": bool(user32.IsIconic(hwnd)),
+                    })
             return True
 
         user32.EnumWindows(callback_type(visit), 0)
+        if application.source == "packaged":
+            from app.tools.windows_uia import inspect_window
+            windows = []
+            # Exact display-title filtering keeps UIA inspection bounded and
+            # avoids associating every Explorer window with the AppsFolder launcher.
+            for candidate in candidate_windows:
+                if not _packaged_title_matches(application, candidate["title"]):
+                    continue
+                try:
+                    inspected = inspect_window(
+                        candidate["title"], target_hwnd=candidate["hwnd"],
+                        target_process_id=candidate["pid"],
+                    )
+                except Exception:
+                    continue
+                descendant_pids = {item.get("process_id") for item in inspected.get("elements", [])}
+                packaged_pids = _packaged_window_process_ids(
+                    application, candidate["title"], descendant_pids,
+                )
+                if packaged_pids:
+                    process_ids.update(packaged_pids)
+                    process_ids.add(candidate["pid"])
+                    windows.append(candidate)
+        else:
+            windows = [candidate for candidate in candidate_windows
+                       if candidate["pid"] in process_ids]
         if len(windows) == 0:
             status = "not_found"
         elif len(windows) == 1:

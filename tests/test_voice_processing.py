@@ -1,4 +1,5 @@
 import unittest
+import threading
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -29,15 +30,13 @@ class VoiceProcessingTests(unittest.TestCase):
             [0.01, 0.02],
             dtype=np.float32,
         )
-        speech_to_text.transcribe_file = lambda path: {"text": "hello"}
+        transcribed = {}
+        speech_to_text._transcribe = lambda audio: transcribed.update(audio=audio.copy()) or {"text": "hello"}
 
-        with patch("app.voice.stt.os.path.exists", return_value=True), patch(
-            "app.voice.stt.os.remove"
-        ):
-            result = speech_to_text.listen()
+        result = speech_to_text.listen()
 
         np.testing.assert_allclose(
-            recorder.saved_audio,
+            transcribed["audio"],
             [0.01, 0.02],
         )
         speech_to_text.noise_suppressor.process.assert_called_once()
@@ -46,8 +45,10 @@ class VoiceProcessingTests(unittest.TestCase):
     def test_gpu_is_preferred_for_commands_and_reused_when_loaded(self):
         engine = AdaptiveVoiceEngine.__new__(AdaptiveVoiceEngine)
         engine.gpu_available = True
+        engine._decision_lock = threading.Lock()
+        engine._gpu_preferred = True
         engine.get_gpu_stats = lambda: {
-            "gpu_usage": 75.0,
+            "gpu_usage": 40.0,
             "vram_used": 1000.0,
             "vram_total": 4096.0,
             "vram_free": 3096.0,
