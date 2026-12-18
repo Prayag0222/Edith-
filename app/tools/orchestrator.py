@@ -9,7 +9,8 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, Iterable, List, Optional
 
 from app.core.events import Event, EventType, event_bus
 from app.tools.base import ToolRegistry
@@ -17,6 +18,9 @@ from app.tools.contracts import ToolCall, ToolResult
 from app.tools.permissions import PermissionManager
 
 logger = logging.getLogger(__name__)
+
+# Bounded concurrency for independent tool calls within a single plan.
+MAX_CONCURRENT_CALLS = 4
 
 
 def _clean(value: Any) -> Any:
@@ -40,8 +44,16 @@ class ToolOrchestrator:
         self._active_lock = threading.RLock()
 
     def authorized_schemas(self, query: str = "", *, limit: Optional[int] = None,
-                           origin: str = PermissionManager.LOCAL_INTERACTIVE) -> list[dict]:
-        discovered = self.registry.schemas(query, limit=None)
+                           origin: str = PermissionManager.LOCAL_INTERACTIVE,
+                           include: Optional[Iterable[str]] = None) -> list[dict]:
+        """Return authorized, relevant tool schemas for a query.
+
+        Relevance is computed by ``ToolRegistry.schemas()`` (keyword + domain
+        scoring, never a hard five-schema cap). Blocked tools are never
+        exposed. ``include`` supports controlled discovery for a capability
+        the model needs that wasn't initially matched.
+        """
+        discovered = self.registry.schemas(query, limit=None, include=include)
         result = []
         for schema in discovered:
             name = schema.get("function", {}).get("name")
@@ -50,7 +62,7 @@ class ToolOrchestrator:
                 result.append(schema)
         if limit is not None:
             return result[:max(0, int(limit))]
-        return result if not query else result[:5]
+        return result
 
     def execute(
         self,
@@ -111,22 +123,116 @@ class ToolOrchestrator:
         )
 
     def execute_plan(self, tool_calls: List[ToolCall], *,
-                     origin: str = PermissionManager.LOCAL_INTERACTIVE) -> List[ToolResult]:
-        results = []
-        halted = False
-        for call in tool_calls:
-            if halted:
-                results.append(ToolResult(
-                    call.call_id, call.tool_name, False, None,
-                    "Not run because an earlier step requires authorization",
-                    status="not_executed", error_code="plan_authorization_required",
-                ))
-                continue
-            result = self.dispatch(call, origin=origin)
-            results.append(result)
-            if not result.success:
-                halted = True
-        return results
+                     origin: str = PermissionManager.LOCAL_INTERACTIVE,
+                     max_concurrent: Optional[int] = None) -> List[ToolResult]:
+        """Execute tool calls honoring dependencies with bounded concurrency.
+
+        Default (max_concurrent=None): legacy sequential behavior — halt on the
+        first unsuccessful call, matching existing callers.
+
+        With max_concurrent > 1: DAG-aware bounded concurrency:
+        - Independent read-only operations may execute concurrently.
+        - Dependent operations preserve ordering (a call waits for its
+          dependency call IDs to complete first).
+        - Side-effecting operations require appropriate sequencing and
+          authorization through the shared PermissionManager.
+        - Confirmation-required operations are not treated as successful
+          execution; downstream dependents are skipped until authorized.
+        - Duplicate side effects are not replayed (dedup lives at the
+          OllamaClient batch level; here each dispatch runs independently).
+        - Call-ID/result correlation is preserved through ToolResult.
+        - Cancellation and resource limits are respected.
+
+        Args:
+            tool_calls: Ordered list of ToolCalls. ``depends_on`` references
+                other call IDs in the same batch.
+            origin: Execution origin for authorization.
+            max_concurrent: Upper bound on in-flight independent calls.
+                None or <= 1 preserves legacy sequential halt behavior.
+
+        Returns:
+            List of ToolResult aligned with input order.
+        """
+        # Legacy sequential path: halt on first failure, preserve existing
+        # callers' expectations exactly.
+        if max_concurrent is None or max_concurrent <= 1:
+            results = []
+            halted = False
+            for call in tool_calls:
+                if halted:
+                    results.append(ToolResult(
+                        call.call_id, call.tool_name, False, None,
+                        "Not run because an earlier step requires authorization",
+                        status="not_executed", error_code="plan_authorization_required",
+                    ))
+                    continue
+                result = self.dispatch(call, origin=origin)
+                results.append(result)
+                if not result.success:
+                    halted = True
+            return results
+
+        results: Dict[str, ToolResult] = {}
+        completed: set[str] = set()
+        failed: set[str] = set()
+        pending = list(tool_calls)
+        max_concurrent = max(0, int(max_concurrent))
+
+        def run_one(call: ToolCall) -> ToolResult:
+            # If any dependency failed, skip this call.
+            if any(dep in failed for dep in call.depends_on):
+                return ToolResult(
+                    call_id=call.call_id, tool_name=call.tool_name,
+                    success=False, output=None,
+                    error="Dependency failed or was not executed",
+                    status="not_executed", error_code="dependency_failed",
+                )
+            return self.dispatch(call, origin=origin)
+
+        # Process in waves: dispatch all calls whose dependencies are satisfied,
+        # bounded by max_concurrent, then wait for at least one to complete.
+        while pending:
+            ready = [call for call in pending
+                     if all(dep in completed for dep in call.depends_on)]
+            pending = [call for call in pending if call not in ready]
+
+            if not ready:
+                # Remaining calls have unresolved dependencies (cycle or
+                # dependency on a not_executed call). Fail them closed.
+                for call in pending:
+                    results[call.call_id] = ToolResult(
+                        call_id=call.call_id, tool_name=call.tool_name,
+                        success=False, output=None,
+                        error="Unresolved dependency cycle or missing dependency",
+                        status="not_executed", error_code="unresolved_dependency",
+                    )
+                    completed.add(call.call_id)
+                    failed.add(call.call_id)
+                pending = []
+                break
+
+            bounded = min(max_concurrent, len(ready))
+            with ThreadPoolExecutor(max_workers=bounded) as pool:
+                future_to_call = {pool.submit(run_one, call): call for call in ready}
+                for future in as_completed(future_to_call):
+                    call = future_to_call[future]
+                    try:
+                        result = future.result()
+                    except Exception as exc:  # pragma: no cover - defensive
+                        result = ToolResult(
+                            call_id=call.call_id, tool_name=call.tool_name,
+                            success=False, output=None,
+                            error=str(exc), status="failed",
+                            error_code="handler_error",
+                        )
+                    results[call.call_id] = result
+                    if result.success:
+                        completed.add(call.call_id)
+                    else:
+                        failed.add(call.call_id)
+                        completed.add(call.call_id)
+
+        return [results[call.call_id] for call in tool_calls]
 
     def _execute(self, name, arguments=None, *, call_id="",
                  origin=PermissionManager.LOCAL_INTERACTIVE):

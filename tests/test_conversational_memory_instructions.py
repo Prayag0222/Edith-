@@ -38,11 +38,15 @@ class _UnderstandingLLM:
 
     def __init__(self, payloads):
         self.payloads = list(payloads)
+        self.generate_for_task_calls = 0
+        self.generate_stream_calls = 0
 
     def generate_for_task(self, messages, task, **kwargs):
+        self.generate_for_task_calls += 1
         return self.payloads.pop(0)
 
     def generate_stream(self, messages, memory_context="", **kwargs):
+        self.generate_stream_calls += 1
         yield "Natural reply."
 
 
@@ -213,7 +217,8 @@ class ExistingPathPreservationTests(unittest.TestCase):
         self.assertEqual(response_llm.generate_stream_calls, 0)
         self.assertEqual(recorder.run_calls, 0)
 
-    def test_complex_task_still_routes_to_planner(self):
+    def test_complex_task_still_uses_native_tool_not_planner(self):
+        """Dependent sequence uses native tool calling, not Planner (T-07 plan §3.2)."""
         recorder = _RecordingExecutionEngine()
         assistant = VesperAssistant()
         assistant.execution_engine = recorder
@@ -228,7 +233,8 @@ class ExistingPathPreservationTests(unittest.TestCase):
             conversation, llm, Mock(),
             "compare three different online courses then save the best links and open the best course",
         )
-        self.assertEqual(recorder.run_calls, 1)
+        self.assertEqual(recorder.run_calls, 0)
+        self.assertEqual(llm.generate_stream_calls, 1)
 
 
 if __name__ == "__main__":

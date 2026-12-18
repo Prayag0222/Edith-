@@ -71,6 +71,13 @@ class ModelManager:
         # issue a fresh network round trip for every provider on every call.
         self._probe_cache: dict[str, tuple[float, bool]] = {}
         self._probe_ttl_seconds = 5.0
+        # Discovery-result cache so repeated refreshes do not hit the network
+        # unnecessarily. A refresh result is reused while fresh unless force=True.
+        self._discovery_cache: dict[str, tuple[float, dict]] = {}
+        self._discovery_ttl_seconds = 60.0
+        # Keys discovered by the most recent refresh, used to report added/
+        # removed models between refreshes.
+        self._last_discovered_keys: set[str] = set()
         self.refresh_inventory()
         self._select_default()
 
@@ -124,6 +131,7 @@ class ModelManager:
                 display_name=f"{ollama_model} (local)",
                 local=True,
                 runtime="ollama",
+                metadata_source="configured:default",
             )
             register(descriptor)
 
@@ -140,6 +148,7 @@ class ModelManager:
                 display_name=f"{online_model} (Groq)",
                 local=False,
                 runtime="openai-compatible",
+                metadata_source="configured:default",
             )
             register(descriptor)
 
@@ -152,15 +161,27 @@ class ModelManager:
                 display_name=f"{gemini_model} (Gemini)",
                 local=False,
                 runtime="gemini-api",
+                metadata_source="configured:default",
             )
             register(descriptor)
 
-    def refresh_inventory(self) -> dict:
-        """Refresh provider discovery without changing the active route."""
+    def refresh_inventory(self, *, force: bool = False) -> dict:
+        """Refresh provider discovery without changing the active route.
+
+        Results are cached for ``_discovery_ttl_seconds`` so repeated refreshes
+        do not hit the network unnecessarily. Pass ``force=True`` to bypass the
+        cache and re-probe every provider.
+        """
+        now = time.time()
+        if not force:
+            cached = self._discovery_cache.get("result")
+            if cached and now - cached[0] < self._discovery_ttl_seconds:
+                return cached[1]
+
+        previous_keys = set(self._last_discovered_keys)
         self._discover_inventory()
         from app.llm.model_catalog import model_catalog
 
-        now = time.time()
         discovered: list[str] = []
         unavailable: dict[str, str] = {}
         provider_discovered: dict[str, set[str]] = {"ollama": set(), "groq": set(), "gemini": set()}
@@ -196,6 +217,8 @@ class ModelManager:
                         ) if advertised in advertised_capabilities
                     ),
                     hardware_requirements={"parameter_size": details.get("parameter_size"), "quantization": details.get("quantization_level"), "family": details.get("family")},
+                    metadata_source="ollama:api_tags",
+                    supports_streaming=True,
                 )
                 self.state.register(descriptor)
                 model_catalog.register(descriptor)
@@ -235,6 +258,8 @@ class ModelManager:
                         reachable=True, runtime="openai-compatible" if provider == "groq" else "gemini-api",
                         context_capacity=item.get("context_length") or item.get("inputTokenLimit"),
                         modalities=tuple(item.get("modalities", ())),
+                        metadata_source=f"{provider}:models",
+                        supports_streaming=True,
                     )
                     self.state.register(descriptor)
                     model_catalog.register(descriptor)
@@ -248,7 +273,22 @@ class ModelManager:
                 self.state.remove_discovered(provider, keys)
 
         self.state.discovered_at = now
-        return {"refreshed_at": now, "discovered": discovered, "unavailable": unavailable}
+
+        # Track added/removed models between refreshes for delta reporting.
+        added = set(discovered) - previous_keys
+        removed = previous_keys - set(discovered)
+        self._last_discovered_keys = set(discovered)
+
+        result = {
+            "refreshed_at": now,
+            "discovered": discovered,
+            "unavailable": unavailable,
+            "added": sorted(added),
+            "removed": sorted(removed),
+        }
+        # Cache the result so repeat refreshes within the TTL do not re-probe.
+        self._discovery_cache["result"] = (now, result)
+        return result
 
     def verify_capability(self, descriptor: ModelDescriptor, capability: str) -> bool:
         """Exercise one low-risk capability using the model's configured adapter."""

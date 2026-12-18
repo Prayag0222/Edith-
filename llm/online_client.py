@@ -75,6 +75,8 @@ class OnlineLLMClient:
         messages: list[dict],
         tools: list[dict] | None,
         request_state: dict | None = None,
+        response_format: dict | str | None = None,
+        cancellation_event=None,
     ):
         payload = {
             "model": self.model,
@@ -83,6 +85,12 @@ class OnlineLLMClient:
         }
         if tools:
             payload["tools"] = tools
+        if response_format is not None:
+            payload["response_format"] = (
+                response_format
+                if isinstance(response_format, dict)
+                else {"type": response_format}
+            )
         request = urllib.request.Request(
             self.base_url.rstrip("/") + "/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
@@ -99,6 +107,10 @@ class OnlineLLMClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 for raw_line in response:
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        return "".join(content), [
+                            tool_calls[index] for index in sorted(tool_calls)
+                        ]
                     line = raw_line.decode("utf-8").strip()
                     if not line.startswith("data:"):
                         continue
@@ -220,6 +232,8 @@ class OnlineLLMClient:
         tools: list[dict] | None,
         stream: bool,
         request_state: dict | None = None,
+        response_format: dict | str | None = None,
+        cancellation_event=None,
     ):
         contents, system_parts = self._gemini_contents(messages)
         body: dict[str, object] = {"contents": contents}
@@ -228,6 +242,14 @@ class OnlineLLMClient:
         declarations = self._gemini_tools(tools)
         if declarations:
             body["tools"] = declarations
+        if response_format is not None:
+            body["generationConfig"] = {
+                "responseMimeType": (
+                    response_format
+                    if isinstance(response_format, str)
+                    else response_format.get("type", "text")
+                )
+            }
         action = "streamGenerateContent" if stream else "generateContent"
         query = "?alt=sse" if stream else ""
         model = urllib.parse.quote(self.gemini_model, safe="-")
@@ -256,6 +278,8 @@ class OnlineLLMClient:
                 content = []
                 tool_calls = []
                 for raw_line in response:
+                    if cancellation_event is not None and cancellation_event.is_set():
+                        return "".join(content), tool_calls
                     line = raw_line.decode("utf-8").strip()
                     if line.startswith("data:"):
                         line = line[5:].strip()
@@ -293,6 +317,10 @@ class OnlineLLMClient:
         tool_executor=None,
         *,
         task: str = "response",
+        memory_context: str = "",
+        environment_context: str = "",
+        response_format: dict | str | None = None,
+        cancellation_event=None,
         request_state: dict | None = None,
         provider: str | None = None,
     ):
@@ -346,6 +374,8 @@ class OnlineLLMClient:
                                 response_messages,
                                 tools,
                                 request_state,
+                                response_format=response_format,
+                                cancellation_event=cancellation_event,
                             )
                         else:
                             text, calls = self._gemini_request(
@@ -353,6 +383,8 @@ class OnlineLLMClient:
                                 tools,
                                 stream=(round_number == 0),
                                 request_state=request_state,
+                                response_format=response_format,
+                                cancellation_event=cancellation_event,
                             )
                     except Exception:
                         logger.info(
@@ -394,6 +426,8 @@ class OnlineLLMClient:
                         "tool_calls": calls,
                     })
                     for index, call in enumerate(calls):
+                        if cancellation_event is not None and cancellation_event.is_set():
+                            return
                         tool_call = normalize_tool_call(call, provider, index=index)
                         tool_call = replace(
                             tool_call, metadata={**tool_call.metadata, "round": round_number}
@@ -446,3 +480,24 @@ class OnlineLLMClient:
                 f"Online providers failed ({len(failures)} attempts)"
             ) from failures[-1]
         raise RuntimeError("No online provider was available")
+
+    def generate_for_task(
+        self,
+        messages: list[dict],
+        task: str,
+        memory_context: str = "",
+        *,
+        environment_context: str = "",
+        response_format: dict | str | None = None,
+    ) -> str:
+        """Non-streaming single-call generation for controlled tasks."""
+        return "".join(
+            self.generate_stream(
+                messages,
+                tools=None,
+                task=task,
+                memory_context=memory_context,
+                environment_context=environment_context,
+                response_format=response_format,
+            )
+        ).strip()

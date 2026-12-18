@@ -274,14 +274,22 @@ class VesperAssistant:
             if understanding.context_kind != "general":
                 snapshot = self.environment_inventory.snapshot()
                 environment_context = self.context_assembler.assemble(understanding, snapshot)
-            action_request = bool(understanding.steps) or bool(re.search(
-                r"\b(open|launch|close|start|stop|create|write|save|delete|remove|move|copy|search|browse|install|run|execute|change|set|turn|mute|play|pause|type|click|press|send|organize|update|fix|debug|build|test)\b",
-                understanding.goal, re.I,
-            ))
-            # Short and two-step requests (including interactive browser tasks)
-            # use the model's observation/tool loop. Reserve planning for larger
-            # objectives; it must not turn an ordinary request into a plan gate.
-            if action_request and len(understanding.steps) > 2:
+            # Routing decision (T07-1):
+            # - Ordinary conversation (no steps) → direct LLM response via
+            #   generate_stream. generate_stream may still use native tool
+            #   calling if the model returns tool calls.
+            # - Simple action or bounded dependent sequence (steps present,
+            #   with or without dependencies) → native tool calling via
+            #   generate_stream. The model's observation loop inside
+            #   OllamaClient handles multi-turn tool execution, including
+            #   dependent sequences such as "open Notepad, create a file,
+            #   write Hello World".
+            # - Complex/open-ended task (is_complex set by request
+            #   understanding) → Planner / ExecutionEngine with verification
+            #   and checkpoints. Step count, dependency presence, and regex
+            #   matching alone do not trigger Planner (T-07 plan §3.2, §5.2).
+            # Dependencies describe execution order, not task complexity.
+            if understanding.is_complex:
                 managed_execution = True
                 result = self.execution_engine.run(
                     understanding.goal, llm=llm, context=environment_context,

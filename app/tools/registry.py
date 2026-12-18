@@ -1,11 +1,14 @@
 import json
 import os
+from typing import Any, Dict, Iterable, List, Optional
+
 from app.tools.base import ToolRegistry, ToolSpec
 from app.tools.orchestrator import ToolOrchestrator
 from app.tools.mcp_bridge import MCPBridge
 from app.tools import (system_tools, media_tools, browser_tools, writing_tools,
                        file_tools, screen_tools, desktop_interaction,
                        browser_automation, development_tools)
+from app.tools.browser_adapter import register_browser_tools
 from app.tools.filesystem import (
     file_operations, editing, copy_move, deletion, directory_operations,
 )
@@ -319,49 +322,55 @@ _add("desktop_keyboard", "Type bounded text or send a supported keyboard shortcu
      desktop_interaction.keyboard_action, "desktop", permissions=("desktop.interact",),
      timeout_seconds=20)
 
-_browser_available = browser_automation.is_configured()
-_add("browser_list_tabs", "List tabs from a host-configured local browser session.",
-     _schema(), browser_automation.list_tabs, "browser", risk="read_only",
-     permissions=("desktop.observe",),
-     available=_browser_available,
-     unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
-_add("browser_read_page_text", "Read bounded visible text from one browser tab.",
-     _schema({"tab_index": {"type": "integer", "minimum": 0, "maximum": 29}}),
-     browser_automation.read_page_text, "browser", risk="read_only",
-     keywords=["youtube", "page content", "page text", "extract"],
-     permissions=("desktop.observe",),
-     available=_browser_available,
-     unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
-_add("browser_inspect_elements", "Inspect visible interactive browser controls and return semantic locator hints.",
-     _schema({"tab_index": {"type": "integer", "minimum": 0, "maximum": 29},
-              "limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
-     browser_automation.inspect_interactive_elements, "browser", risk="read_only",
-     keywords=["youtube", "interactive elements", "controls", "inspect page"],
-     permissions=("desktop.observe",), available=_browser_available,
-     unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
-_add("browser_navigate", "Navigate one connected browser tab to an HTTP or HTTPS URL.",
-     _schema({"url": {"type": "string"},
-              "tab_index": {"type": "integer", "minimum": 0, "maximum": 29}}, ["url"]),
-     browser_automation.navigate, "browser", permissions=("desktop.interact",),
-     keywords=["youtube", "navigate", "url"],
-     available=_browser_available,
-     unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
-_add("browser_scroll", "Scroll a connected browser tab and observe its viewport position.",
-     _schema({"tab_index": {"type": "integer", "minimum": 0, "maximum": 29},
-              "direction": {"type": "string", "enum": ["up", "down"]},
-              "amount": {"type": "integer", "minimum": 1, "maximum": 3000}},
-             ["direction"]), browser_automation.scroll, "browser",
-     permissions=("desktop.interact",), available=_browser_available,
-     unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
-_add("browser_interact", "Click, fill, or press a key on a uniquely matched browser control through a semantic locator.",
-     _schema({"action": {"type": "string", "enum": ["click", "fill", "press_key", "download"]},
-              "strategy": {"type": "string", "enum": ["role", "label", "placeholder", "text", "css"]},
-              "target": {"type": "string"}, "tab_index": {"type": "integer", "minimum": 0, "maximum": 29},
-              "value": {"type": "string"}}, ["action", "strategy", "target"]),
-     browser_automation.interact, "browser", permissions=("desktop.interact",),
-     keywords=["youtube", "search", "search field", "interactive control"],
-     available=_browser_available,
-     unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
+_register_direct_browser = True
+try:
+    register_browser_tools(registry)
+except Exception as exc:  # pragma: no cover - environment-dependent
+    _register_direct_browser = False
+    # Fall back to CDP-based browser tools if direct Playwright registration fails.
+    _browser_available = browser_automation.is_configured()
+    _add("browser_list_tabs", "List tabs from a host-configured local browser session.",
+         _schema(), browser_automation.list_tabs, "browser", risk="read_only",
+         permissions=("desktop.observe",),
+         available=_browser_available,
+         unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
+    _add("browser_read_page_text", "Read bounded visible text from one browser tab.",
+         _schema({"tab_index": {"type": "integer", "minimum": 0, "maximum": 29}}),
+         browser_automation.read_page_text, "browser", risk="read_only",
+         keywords=["youtube", "page content", "page text", "extract"],
+         permissions=("desktop.observe",),
+         available=_browser_available,
+         unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
+    _add("browser_inspect_elements", "Inspect visible interactive browser controls and return semantic locator hints.",
+         _schema({"tab_index": {"type": "integer", "minimum": 0, "maximum": 29},
+                  "limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
+         browser_automation.inspect_interactive_elements, "browser", risk="read_only",
+         keywords=["youtube", "interactive elements", "controls", "inspect page"],
+         permissions=("desktop.observe",), available=_browser_available,
+         unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
+    _add("browser_navigate", "Navigate one connected browser tab to an HTTP or HTTPS URL.",
+         _schema({"url": {"type": "string"},
+                  "tab_index": {"type": "integer", "minimum": 0, "maximum": 29}}, ["url"]),
+         browser_automation.navigate, "browser", permissions=("desktop.interact",),
+         keywords=["youtube", "navigate", "url"],
+         available=_browser_available,
+         unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
+    _add("browser_scroll", "Scroll a connected browser tab and observe its viewport position.",
+         _schema({"tab_index": {"type": "integer", "minimum": 0, "maximum": 29},
+                  "direction": {"type": "string", "enum": ["up", "down"]},
+                  "amount": {"type": "integer", "minimum": 1, "maximum": 3000}},
+                 ["direction"]), browser_automation.scroll, "browser",
+         permissions=("desktop.interact",), available=_browser_available,
+         unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
+    _add("browser_interact", "Click, fill, or press a key on a uniquely matched browser control through a semantic locator.",
+         _schema({"action": {"type": "string", "enum": ["click", "fill", "press_key", "download"]},
+                  "strategy": {"type": "string", "enum": ["role", "label", "placeholder", "text", "css"]},
+                  "target": {"type": "string"}, "tab_index": {"type": "integer", "minimum": 0, "maximum": 29},
+                  "value": {"type": "string"}}, ["action", "strategy", "target"]),
+         browser_automation.interact, "browser", permissions=("desktop.interact",),
+         keywords=["youtube", "search", "search field", "interactive control"],
+         available=_browser_available,
+         unavailable_reason="Configure a loopback VESPER_CDP_ENDPOINT and install Playwright")
 
 _development_available = development_tools.is_configured()
 _add("run_development_command", "Run a host-allowlisted command inside the configured development workspace.",
@@ -408,12 +417,14 @@ registry.register(ToolSpec(
 TOOL_SCHEMAS = orchestrator.authorized_schemas("")
 
 
-def get_tool_schemas(query: str = "", *, origin=PermissionManager.LOCAL_INTERACTIVE):
-    return orchestrator.authorized_schemas(query, origin=origin)
+def get_tool_schemas(query: str = "", *, origin=PermissionManager.LOCAL_INTERACTIVE,
+                     include: Optional[Iterable[str]] = None):
+    return orchestrator.authorized_schemas(query, origin=origin, include=include)
 
 
-def get_tools(query: str = "", *, origin=PermissionManager.LOCAL_INTERACTIVE):
-    return get_tool_schemas(query, origin=origin)
+def get_tools(query: str = "", *, origin=PermissionManager.LOCAL_INTERACTIVE,
+              include: Optional[Iterable[str]] = None):
+    return get_tool_schemas(query, origin=origin, include=include)
 
 
 def execute_tool(name: str, arguments: dict, *, origin=PermissionManager.LOCAL_INTERACTIVE) -> str:

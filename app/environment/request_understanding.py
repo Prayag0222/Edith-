@@ -21,6 +21,7 @@ class RequestUnderstanding:
     source: str = "raw_request"
     is_memory_instruction: bool = False
     memory_content: str = ""
+    is_complex: bool = False
 
 
 class RequestUnderstandingService:
@@ -93,6 +94,7 @@ class RequestUnderstandingService:
             question = payload.get("clarification_question", "")
             is_memory_instruction = bool(payload.get("is_memory_instruction") is True)
             memory_content = str(payload.get("memory_content", "") or "")[:500]
+            is_complex = bool(payload.get("is_complex") is True)
             return RequestUnderstanding(
                 raw_request=raw,
                 goal=payload["goal"][:2000] or raw.strip(),
@@ -106,6 +108,7 @@ class RequestUnderstandingService:
                 source="llm_parsed",
                 is_memory_instruction=is_memory_instruction,
                 memory_content=memory_content,
+                is_complex=is_complex,
             )
         except Exception:
             return fallback

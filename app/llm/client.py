@@ -3,6 +3,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -290,8 +291,9 @@ SELF-DESCRIPTION
                     else request_state["provider"]
                 )
                 logger.info(
-                    "[PERF] response_total=%.1fms first_token=%sms "
+                    "[PERF] request_id=%s response_total=%.1fms first_token=%sms "
                     "provider=%s model=%s",
+                    request_state.get("request_id", "-") if request_state else "-",
                     (time.perf_counter() - started) * 1000,
                     first_token_label,
                     provider,
@@ -316,6 +318,9 @@ SELF-DESCRIPTION
         task = getattr(self._request_local, "task", "response")
         request_state = getattr(self._request_local, "state", None)
         url = f"{self.base_url}/api/chat"
+        request_id = str(uuid.uuid4())
+        if request_state is not None:
+            request_state["request_id"] = request_id
 
         chat_messages = self._build_messages(
             messages,
@@ -705,12 +710,17 @@ SELF-DESCRIPTION
         messages: list[dict],
         task: str,
         memory_context: str = "",
+        *,
+        environment_context: str = "",
+        response_format: dict | str | None = None,
     ) -> str:
         return "".join(
             self.generate_stream(
                 messages,
                 memory_context,
                 task=task,
+                environment_context=environment_context,
+                response_format=response_format,
             )
         ).strip()
 
